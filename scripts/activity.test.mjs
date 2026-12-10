@@ -334,11 +334,14 @@ test("loads older turns on request and keeps timing unavailable when the start i
   const f = await rollout(t, lines);
   const recent = await f.read();
   assert.equal(recent.turnCount, 7);
-  assert.deepEqual(recent.recentTurns.map(({ durationMs }) => durationMs), [6000, 5000, 4000, 3000, 2000]);
-  const all = await f.read({ turnLimit: 10 });
+  assert.deepEqual(recent.recentTurns.map(({ durationMs }) => durationMs), [6000, 5000, 4000]);
+  const expanded = await f.read({ turnLimit: 6 });
+  assert.deepEqual(expanded.recentTurns.map(({ durationMs }) => durationMs), [6000, 5000, 4000, 3000, 2000, 1000]);
+  const all = await f.read({ turnLimit: 9 });
   assert.equal(all.recentTurns.length, 7);
   assert.equal(all.recentTurns.at(-1).inputTokens, 900);
   assert.equal(all.recentTurns.at(-1).durationMs, null);
+  assert.deepEqual((await f.read()).recentTurns, recent.recentTurns);
 });
 
 test("exposes bounded first-sentence titles and image labels only when requested", async (t) => {
@@ -372,7 +375,7 @@ test("exposes bounded first-sentence titles and image labels only when requested
     message("user", "长".repeat(150)),
     event("task_complete", "long"),
   ]);
-  const panel = await f.read({ includePrompts: true });
+  const panel = await f.read({ includePrompts: true, turnLimit: 5 });
   assert.deepEqual(panel.recentTurns.map(t => t.prompt), [
     { kind: "text", title: "长".repeat(95) + "…" },
     undefined,
@@ -383,6 +386,6 @@ test("exposes bounded first-sentence titles and image labels only when requested
   assert.ok(panel.recentTurns[1].compacted);
   assert.doesNotMatch(JSON.stringify(panel.recentTurns), /private|report the difference/);
 
-  const regular = await f.read();
+  const regular = await f.read({ turnLimit: 5 });
   assert.ok(regular.recentTurns.every(t => !Object.hasOwn(t, "prompt")));
 });

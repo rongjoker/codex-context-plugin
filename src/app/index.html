@@ -130,6 +130,9 @@
 
       /* One row component for problems and context sections alike. */
       .items { list-style: none; margin: 6px 0 0; padding: 0; }
+      .turn-history-toggle { width: 100%; padding: 0; border: 0; color: inherit; background: none; font-family: inherit; font-size: inherit; text-align: left; cursor: pointer; align-items: center; }
+      .turn-history-toggle[aria-expanded="true"] .chev { transform: rotate(90deg); }
+      .turn-history-controls { display: flex; flex-wrap: wrap; gap: 8px; }
       .item + .item { border-top: 1px solid var(--line); }
       .item-head { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 9px 0; cursor: pointer; }
       .item-head .info { margin: -4px -2px; }

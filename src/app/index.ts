@@ -1,6 +1,7 @@
 import { App, applyDocumentTheme, applyHostFonts, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { durationText, messagesLeftText } from "../format.js";
 import type { AgentsFile, Block, ContextItem, ContextSnapshot, ContextTurn, Problem, SkillChoice, SkillChoices, TokenBreakdown, TurnModel, TurnUsage, View } from "../types.js";
+import { TURN_HISTORY_PAGE_SIZE } from "../types.js";
 
 // The tab refreshes when the thread records a turn update (the server watches the
 // rollout file and answers a long-poll) and when it becomes visible again; no timer polling.
@@ -17,7 +18,8 @@ const root = document.getElementById("context-app")!;
 let state: ContextSnapshot | null = null;
 let loading = false;
 let pendingRefresh: Promise<boolean> | null = null;
-let turnLimit: number | undefined;
+let turnLimit = TURN_HISTORY_PAGE_SIZE;
+let historyCollapsed = false;
 let loadingEarlier = false;
 let earlierError = false;
 let compactCopy: "copied" | "unavailable" | null = null;
@@ -496,30 +498,53 @@ function turnRow(t: ContextTurn): string {
 }
 
 function activitySection(s: ContextSnapshot): string {
-  const turns = s.recentTurns;
-  if (!turns?.length) return "";
-  const count = s.turnCount ?? turns.length;
+  const history = s.recentTurns;
+  if (!history?.length) return "";
+  const turns = history.slice(0, turnLimit);
+  const count = s.turnCount ?? history.length;
   const hasEarlier = count > turns.length;
+  const canCollapse = turns.length > TURN_HISTORY_PAGE_SIZE;
   return `<section class="block">
-    <div class="label">Turn history(${int(count)})</div>
-    <ol class="items">${turns.map(turnRow).join("")}</ol>
-    ${hasEarlier ? `<button class="btn small" type="button" data-action="earlier-turns"${loadingEarlier ? " disabled" : ""}>${loadingEarlier ? "Loading…" : "Show earlier turns"}</button>` : ""}
-    ${earlierError ? '<div class="err small" role="status">Could not load earlier turns. Try again.</div>' : ""}
+    <button class="turn-history-toggle row label" type="button" data-action="toggle-turn-history" aria-expanded="${!historyCollapsed}" aria-controls="turn-history-body">
+      <span>Turn history(${int(count)})</span><span aria-hidden="true">${CHEVRON}</span>
+    </button>
+    <div id="turn-history-body"${historyCollapsed ? " hidden" : ""}>${historyCollapsed ? "" : `
+      <ol class="items">${turns.map(turnRow).join("")}</ol>
+      ${hasEarlier || canCollapse ? `<div class="turn-history-controls">
+        ${hasEarlier ? `<button class="btn small" type="button" data-action="earlier-turns"${loadingEarlier ? " disabled" : ""}>${loadingEarlier ? "Loading…" : "Show earlier turns"}</button>` : ""}
+        ${canCollapse ? '<button class="btn small" type="button" data-action="collapse-earlier-turns">Collapse</button>' : ""}
+      </div>` : ""}
+      ${earlierError ? '<div class="err small" role="status">Could not load earlier turns. Try again.</div>' : ""}
+    `}</div>
   </section>`;
 }
 
 async function loadEarlierTurns(): Promise<void> {
-  if (loadingEarlier) return;
+  const threadId = state?.thread?.id;
+  if (loadingEarlier || !threadId) return;
+  const before = turnLimit;
+  const requested = before + TURN_HISTORY_PAGE_SIZE;
   loadingEarlier = true;
   earlierError = false;
   render();
   await pendingRefresh;
-  const shown = state?.recentTurns?.length ?? 0;
-  const success = await refresh(false, shown + 10);
+  if (state?.thread?.id === threadId && turnLimit === before) {
+    const loaded = state.recentTurns?.length ?? 0;
+    const havePage = loaded >= Math.min(requested, state.turnCount ?? loaded);
+    const success = havePage || await refresh(false, requested);
+    // Collapse or a conversation switch can happen while the page request is in flight.
+    if (state?.thread?.id === threadId && turnLimit === before) {
+      const received = state.recentTurns?.length ?? 0;
+      earlierError = !success || received < Math.min(requested, state.turnCount ?? received);
+      if (!earlierError) turnLimit = requested;
+    }
+  }
   loadingEarlier = false;
-  earlierError = !success || ((state?.recentTurns?.length ?? 0) <= shown && (state?.turnCount ?? 0) > shown);
   render();
-  root.querySelector<HTMLElement>('[data-action="earlier-turns"]')?.focus();
+  if (!historyCollapsed && state?.thread?.id === threadId && (turnLimit === requested || earlierError)) {
+    (root.querySelector<HTMLElement>('[data-action="earlier-turns"]')
+      ?? root.querySelector<HTMLElement>('[data-action="collapse-earlier-turns"]'))?.focus();
+  }
 }
 
 // ---------- what's in context ----------
@@ -672,6 +697,19 @@ root.addEventListener("click", (event) => {
   if (target.dataset.action === "refresh") refresh(true);
   if (target.dataset.action === "copy-compact") void copyCompact();
   if (target.dataset.action === "earlier-turns") void loadEarlierTurns();
+  if (target.dataset.action === "collapse-earlier-turns") {
+    turnLimit = TURN_HISTORY_PAGE_SIZE;
+    earlierError = false;
+    const recent = state?.recentTurns?.slice(0, turnLimit) ?? [];
+    if (openRow?.startsWith("turn-") && !recent.some((turn) => openRow === `turn-${turn.number}`)) openRow = null;
+    render();
+    root.querySelector<HTMLElement>('[data-action="earlier-turns"]')?.focus();
+  }
+  if (target.dataset.action === "toggle-turn-history") {
+    historyCollapsed = !historyCollapsed;
+    render();
+    root.querySelector<HTMLElement>('[data-action="toggle-turn-history"]')?.focus();
+  }
   if (target.dataset.action === "row" && target.dataset.id) {
     openRow = openRow === target.dataset.id ? null : target.dataset.id;
     render();
@@ -820,7 +858,18 @@ function refresh(manual = false, requestedTurnLimit = turnLimit): Promise<boolea
   return pendingRefresh;
 }
 
-async function readSnapshot(manual: boolean, requestedTurnLimit: number | undefined): Promise<boolean> {
+function applySnapshot(next: ContextSnapshot): void {
+  if (state?.thread && state.thread.id !== next.thread?.id) {
+    turnLimit = TURN_HISTORY_PAGE_SIZE;
+    historyCollapsed = false;
+    earlierError = false;
+    if (openRow?.startsWith("turn-")) openRow = null;
+  }
+  state = next;
+  checkedAt = Date.now();
+}
+
+async function readSnapshot(manual: boolean, requestedTurnLimit: number): Promise<boolean> {
   loading = true;
   if (manual) render();
   const before = seen(state);
@@ -830,13 +879,11 @@ async function readSnapshot(manual: boolean, requestedTurnLimit: number | undefi
       arguments: {
         view: state?.view ?? guessView(),
         ...(state?.thread?.isCurrent ? { threadId: state.thread.id } : { since: openedAt }),
-        ...(requestedTurnLimit != null ? { turnLimit: requestedTurnLimit } : {}),
+        turnLimit: requestedTurnLimit,
       },
     });
     if (!result.isError && result.structuredContent) {
-      state = result.structuredContent as unknown as ContextSnapshot;
-      checkedAt = Date.now();
-      turnLimit = requestedTurnLimit;
+      applySnapshot(result.structuredContent as unknown as ContextSnapshot);
       return true;
     }
   } catch {
@@ -863,8 +910,7 @@ function applyContext(ctx: ReturnType<App["getHostContext"]>): void {
 
 app.ontoolresult = (result) => {
   if (result.structuredContent) {
-    state = result.structuredContent as unknown as ContextSnapshot;
-    checkedAt = Date.now();
+    applySnapshot(result.structuredContent as unknown as ContextSnapshot);
     render();
     follow();
   }

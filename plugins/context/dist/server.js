@@ -38460,8 +38460,10 @@ import { readdir, stat as stat3 } from "node:fs/promises";
 import { dirname as dirname3, join as join6 } from "node:path";
 import * as zlib from "node:zlib";
 
+// src/types.ts
+var TURN_HISTORY_PAGE_SIZE = 3;
+
 // src/server/activity.ts
-var DEFAULT_TURN_LIMIT = 5;
 var LARGEST_ITEMS = 5;
 var PENDING_CALLS = 128;
 var PROMPT_TITLE_LENGTH = 96;
@@ -38658,7 +38660,7 @@ var RecentActivity = class {
     if (turn.inputTokens === null && !turn.prompt && !turn.models && !turn.usage && !turn.compacted && !turn.largest.length && !turn.skippedItems && turn.startedAt == null && turn.durationMs == null) return;
     this.finished.push(turn);
   }
-  result(limit = DEFAULT_TURN_LIMIT, includePrompts = false) {
+  result(limit = TURN_HISTORY_PAGE_SIZE, includePrompts = false) {
     const reserved = this.active ? 1 : 0;
     const turns = this.finished.slice(Math.max(0, this.finished.length - (limit - reserved))).reverse();
     if (this.active) turns.unshift(this.active);

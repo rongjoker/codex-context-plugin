@@ -54,7 +54,7 @@ for (const spec of plugin.frames) {
     if (event.source !== frame.contentWindow) return;
     const msg = event.data; const reply = (result) => frame.contentWindow.postMessage({ jsonrpc: "2.0", id: msg.id, result }, "*");
     const snap = (await snapshots)[spec.key];
-    const fresh = (limit = 5) => ({
+    const fresh = (limit = 3) => ({
       ...snap,
       structuredContent: {
         ...snap.structuredContent,

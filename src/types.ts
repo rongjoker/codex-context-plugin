@@ -2,6 +2,7 @@
 // o200k_base tokenizer when available (`exactTokens`), otherwise ceil(bytes / 4).
 
 export type View = "panel" | "inline";
+export const TURN_HISTORY_PAGE_SIZE = 3;
 
 export type ContextItem = {
   kind: "user" | "assistant" | "terminal" | "mcp" | "tool";

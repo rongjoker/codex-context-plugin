@@ -1,4 +1,5 @@
 import type { ContextItem, ContextTurn, ModelTokenUsage, ModelUsage, TokenBreakdown, TurnModel } from "../types.js";
+import { TURN_HISTORY_PAGE_SIZE } from "../types.js";
 import { countTokens } from "./tokens.js";
 
 export type LoggedItem = {
@@ -22,7 +23,6 @@ type TurnEvent = {
 
 type RecordedTurn = ContextTurn & { id?: string; rootId?: string; settings?: TurnModel };
 
-const DEFAULT_TURN_LIMIT = 5;
 const LARGEST_ITEMS = 5;
 const PENDING_CALLS = 128;
 const PROMPT_TITLE_LENGTH = 96;
@@ -244,7 +244,7 @@ export class RecentActivity {
     this.finished.push(turn);
   }
 
-  result(limit = DEFAULT_TURN_LIMIT, includePrompts = false): { turns: ContextTurn[]; ids: (string | undefined)[]; count: number } {
+  result(limit = TURN_HISTORY_PAGE_SIZE, includePrompts = false): { turns: ContextTurn[]; ids: (string | undefined)[]; count: number } {
     const reserved = this.active ? 1 : 0;
     const turns = this.finished.slice(Math.max(0, this.finished.length - (limit - reserved))).reverse();
     if (this.active) turns.unshift(this.active);
