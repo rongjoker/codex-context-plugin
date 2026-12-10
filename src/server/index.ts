@@ -116,14 +116,15 @@ function prewarm(s: ContextSnapshot): ContextSnapshot {
 const snapshot = (view: View, threadId: string | undefined, since?: number, turnLimit?: number) =>
   contextSnapshot(view, threadId, since, turnLimit).then(prewarm).then(result);
 
+const displayName = "ShowMeTheTokens";
 const server = new McpServer({
   name: "context-dev",
-  title: "Context Dev",
+  title: displayName,
   version: __VERSION__,
   icons: [icon],
 });
 
-registerAppResource(server, "Context Dev", UI, {}, async () => ({
+registerAppResource(server, displayName, UI, {}, async () => ({
   contents: [
     {
       uri: UI,
@@ -140,7 +141,7 @@ registerAppResource(server, "Context Dev", UI, {}, async () => ({
 server.registerTool(
   "context.panel",
   {
-    title: "Context Dev",
+    title: displayName,
     description: "Show what fills this conversation's context beside it.",
     inputSchema: z.object({}),
     annotations: readonly,
@@ -212,7 +213,7 @@ server.registerTool(
   "context.wait",
   {
     title: "Wait for thread changes",
-    description: "Resolves when the thread records a new model request, or after about 40 seconds.",
+    description: "Resolves when the thread records a turn or token update, or after about 40 seconds.",
     inputSchema: z.object({
       threadId: z.string().optional(),
       since: z.number().optional(),

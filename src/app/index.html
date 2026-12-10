@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Context</title>
+    <title>ShowMeTheTokens</title>
     <style>
       /* Every color comes from the host's MCP Apps variables, which Codex maps to its
          own theme tokens. Fallbacks mirror Codex's light and dark values. */
@@ -142,12 +142,18 @@
       .item-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: var(--font-weight-medium, 500); }
       .item-title-group { flex: 1; min-width: 0; }
       .item-title-group .item-title { display: block; }
-      .item-subtitle { display: block; margin-top: 2px; }
+      .item-subtitle { display: block; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; }
       .cost { font-size: 12px; color: var(--fg-2); white-space: nowrap; font-variant-numeric: tabular-nums; }
       .chev { flex: none; color: var(--fg-3); transition: transform 0.15s; }
       .item.open .chev { transform: rotate(90deg); }
       .item-body { display: grid; gap: 8px; padding: 0 0 12px 15px; min-width: 0; }
       .item-body .list { margin: 0; }
+      .subagent-details + .subagent-details { margin-top: 6px; }
+      .turn-model-usage + .turn-model-usage { margin-top: 6px; }
+      .token-breakdown { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 3px 0 5px; }
+      .token-breakdown dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px; margin: 0; }
+      .token-breakdown dd { margin: 0; text-align: right; }
+      .token-breakdown dt:first-child, .token-breakdown dd:nth-child(2) { font-weight: var(--font-weight-medium, 500); }
       .fix { color: var(--fg-2); }
       .info { display: inline-grid; place-items: center; width: 22px; height: 22px; margin: -3px -4px -3px -2px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--fg-3); cursor: pointer; }
       .info:hover, .info.on { color: var(--fg); background: var(--track); }
@@ -198,6 +204,9 @@
 
       .list { list-style: none; margin: 8px 0 0; padding: 0; }
       .kv { display: flex; justify-content: space-between; gap: 12px; padding: 2px 0; min-width: 0; }
+      .model-usage-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 8px; padding: 2px 0; }
+      .model-usage-row .num { text-align: right; }
+      .model-name { overflow-wrap: anywhere; }
       .file + .file { margin-top: 8px; }
 
       .notes { list-style: none; margin: 0; padding: 0; }

@@ -3,11 +3,13 @@
 // skills catalog the thread loaded. Rollouts are append-only JSONL that can reach GBs, so
 // only the record types that matter are JSON-parsed, and each thread's parse is kept and
 // resumed from the last complete line.
-import { open, readdir, stat } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { readdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import * as zlib from "node:zlib";
 import { codexHome } from "./paths.js";
-import type { Block, ContextTurn } from "../types.js";
-import { RecentActivity, type LoggedItem } from "./activity.js";
+import type { Block, ContextTurn, ModelUsage, SubagentUsage, TokenBreakdown, TurnModel, TurnUsage } from "../types.js";
+import { addModelTotal, addRequestUsage, RecentActivity, type LoggedItem } from "./activity.js";
 import { countTokens } from "./tokens.js";
 
 export type BlockKey = Exclude<Block["key"], "system">;
@@ -18,6 +20,7 @@ export type Rollout = {
   start: { inputTokens: number; systemTokens: number; blocks: Map<BlockKey, number>; userTokens: number } | null;
   latest: { inputTokens: number; systemTokens: number; blocks: Map<BlockKey, Tally>; compactions: number } | null;
   contextWindow: number | null;
+  contextUsed: number | null;
   // AGENTS.md text as loaded, without the message wrapper; null when the history is incomplete.
   agents: { text: string; directory: string | null } | null;
   skillsCatalog: string | null;
@@ -27,7 +30,10 @@ export type Rollout = {
   latestTotal: number | null;
   growth: { perMessage: number; samples: number } | null;
   recentTurns: ContextTurn[];
+  recentTurnIds: (string | undefined)[];
   turnCount: number;
+  modelUsage: ModelUsage;
+  subagentUsage: Map<string, SubagentUsage>;
 };
 
 const GROWTH_TURNS = 5;
@@ -97,6 +103,18 @@ type RolloutOptions = { turnLimit?: number; includePrompts?: boolean };
 type Place = { path: string; start: number; end: number };
 type Compaction = { place: Place | null; tallies: Map<BlockKey, Tally> | null };
 type Latest = { inputTokens: number; systemTokens: number; ledger: Map<BlockKey, Tally>; base: Compaction | null; compactions: number };
+type AncestorUsage = TurnUsage & {
+  settings?: TurnModel;
+};
+
+function tokenNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function tokenSubset(value: unknown, total: number): number | null {
+  const tokens = tokenNumber(value);
+  return tokens !== null && tokens <= total ? tokens : null;
+}
 
 class Parser {
   // True until the thread's first model output: those parts make up the first request.
@@ -113,6 +131,7 @@ class Parser {
   private compaction: Compaction | null = null;
   private latest: Latest | null = null;
   private contextWindow: number | null = null;
+  private contextUsed: number | null = null;
   private firstSystemTokens: number | null = null;
   private systemTokens = 0;
   private world: World | null = null;
@@ -122,6 +141,13 @@ class Parser {
   private turnBase: number | null = null; // context size the current turn grows from
   private deltas: number[] = [];
   private activity = new RecentActivity();
+  private tokensByModel = new Map<string | null, ModelUsage["models"][number]>();
+  private tokensByAncestorTurn = new Map<string, AncestorUsage>();
+  private agentName: string | null = null;
+  private cumulativeTokens: number | null = null;
+  private loggedRequestModel: { model: string; cumulative: number } | null = null;
+  private tokensSinceCumulative = 0;
+  private usageIncomplete = false;
 
   constructor(readonly fromBase: boolean) {
     this.collecting = fromBase;
@@ -144,6 +170,8 @@ class Parser {
         return payloadType === "token_count" || payloadType === "task_started"
           || payloadType === "task_complete" || payloadType === "turn_aborted" ? "parse" : "skip";
       case "session_meta":
+      case "turn_context":
+      case "token_usage_record":
       case "world_state":
         return "parse";
       case "compacted":
@@ -180,11 +208,28 @@ class Parser {
     switch (record?.type) {
       case "session_meta":
         return this.meta(payload);
+      case "turn_context":
+        this.activity.modelSettings(payload ?? {}, {
+          model: typeof payload?.model === "string" && payload.model ? payload.model : null,
+          effort: typeof payload?.effort === "string" && payload.effort ? payload.effort : null,
+        });
+        this.ancestorUsage();
+        return;
+      case "token_usage_record": {
+        const cumulative = tokenNumber(payload?.thread_token_usage?.total_tokens);
+        this.loggedRequestModel = typeof payload?.model === "string" && payload.model && cumulative !== null
+          ? { model: payload.model, cumulative } : null;
+        return;
+      }
       case "response_item":
         return this.item(payload);
       case "event_msg":
         if (payload?.type === "token_count") this.tokenCount(payload.info);
-        else if (payload?.type === "task_started") this.activity.start(payload, record.timestamp);
+        else if (payload?.type === "task_started") {
+          this.loggedRequestModel = null;
+          this.activity.start(payload, record.timestamp);
+          this.ancestorUsage();
+        }
         else if (payload?.type === "task_complete") {
           this.turnEnd();
           this.activity.finish("finished", payload, record.timestamp);
@@ -196,6 +241,7 @@ class Parser {
   }
 
   private meta(payload: any): void {
+    if (typeof payload?.agent_nickname === "string" && payload.agent_nickname.trim()) this.agentName = payload.agent_nickname;
     const base = payload?.base_instructions;
     const text = typeof base === "string" ? base : typeof base?.text === "string" ? base.text : null;
     if (text === null) return;
@@ -257,14 +303,105 @@ class Parser {
     this.request++;
   }
 
+  private modelTokens(model: string | null, tokens: number, cachedInput: number | null = null): void {
+    if (tokens <= 0) return;
+    addModelTotal(this.tokensByModel, { model, tokens, nonCachedTokens: cachedInput === null ? null : tokens - cachedInput });
+    if (model === null) this.usageIncomplete = true;
+  }
+
+  private ancestorUsage(): AncestorUsage | undefined {
+    const rootId = this.activity.ancestorTurnId;
+    if (!rootId) return;
+    let usage = this.tokensByAncestorTurn.get(rootId);
+    if (!usage) {
+      usage = { models: [], incomplete: false };
+      this.tokensByAncestorTurn.set(rootId, usage);
+    }
+    usage.settings = this.activity.requestSettings ?? usage.settings;
+    return usage;
+  }
+
+  private requestTokens(model: string | null, tokens: number, breakdown?: TokenBreakdown): void {
+    if (tokens <= 0) return;
+    this.modelTokens(model, tokens, breakdown?.cachedInput);
+    const settings = { model, effort: this.activity.requestSettings?.effort ?? null };
+    this.activity.addUsage(settings, tokens, breakdown);
+    const usage = this.ancestorUsage();
+    if (!usage) return;
+    addRequestUsage(usage.models, settings, tokens, breakdown);
+    if (!model || !breakdown) usage.incomplete = true;
+  }
+
+  private markUsageIncomplete(): void {
+    this.usageIncomplete = true;
+    this.activity.markUsageIncomplete();
+    const usage = this.ancestorUsage();
+    if (usage) usage.incomplete = true;
+  }
+
+  private recordUsage(info: any): void {
+    const last = info?.last_token_usage;
+    const input = tokenNumber(last?.input_tokens);
+    const output = tokenNumber(last?.output_tokens);
+    // Compaction also emits a context size in last.total_tokens, with zero input and output.
+    const request = input !== null && output !== null ? input + output : null;
+    const total = tokenNumber(info?.total_token_usage?.total_tokens);
+    // Pair the detailed request record with its token_count by cumulative usage. The request
+    // record can name a routed model that differs from the turn's configured model.
+    const logged = this.loggedRequestModel;
+    const model = logged && logged.cumulative === total ? logged.model : this.activity.requestSettings?.model ?? null;
+    this.loggedRequestModel = null;
+    const breakdown = input !== null && output !== null ? {
+      input, output,
+      cachedInput: tokenSubset(last.cached_input_tokens, input),
+      cacheWriteInput: tokenSubset(last.cache_write_input_tokens, input),
+      reasoningOutput: info.last_usage_includes_reasoning === false ? null : tokenSubset(last.reasoning_output_tokens, output),
+    } : undefined;
+    if (total === null) {
+      if (request !== null) {
+        this.requestTokens(model, request, breakdown);
+        this.tokensSinceCumulative += request;
+      } else if (last) this.markUsageIncomplete();
+      return;
+    }
+
+    const previous = this.cumulativeTokens;
+    const counted = this.tokensSinceCumulative;
+    this.cumulativeTokens = total;
+    this.tokensSinceCumulative = 0;
+    if (previous === null || total < previous) {
+      // A resumed or forked log can start with earlier usage in its counter. Only credit
+      // the request observed here, so inherited history isn't charged to this model or agent.
+      const added = Math.min(Math.max(0, total - counted), request ?? 0);
+      this.requestTokens(model, added, added === request ? breakdown : undefined);
+      if (total !== added + counted || previous !== null) this.markUsageIncomplete();
+      return;
+    }
+
+    const added = total - previous - counted;
+    if (added <= 0) return;
+    const observed = request !== null && added >= request ? request : 0;
+    this.requestTokens(model, observed, breakdown);
+    if (added > observed) {
+      this.modelTokens(null, added - observed);
+      this.markUsageIncomplete();
+    }
+  }
+
   private tokenCount(info: any): void {
+    this.recordUsage(info);
     if (typeof info?.model_context_window === "number") this.contextWindow = info.model_context_window;
-    const input = info?.last_token_usage?.input_tokens;
-    // A compaction resets usage with a zero record; it measures no request.
+    const usage = info?.last_token_usage;
+    const total = usage?.total_tokens;
+    const hasTotal = typeof total === "number" && Number.isFinite(total) && total >= 0;
+    // Codex also records the compacted context here, with zero request input.
+    if (hasTotal) this.contextUsed = total;
+    const input = usage?.input_tokens;
     if (typeof input !== "number" || input <= 0) return;
     this.activity.request(input);
-    const output = info?.last_token_usage?.output_tokens;
+    const output = usage?.output_tokens;
     this.lastTotal = input + (typeof output === "number" ? output : 0);
+    if (!hasTotal) this.contextUsed = this.lastTotal;
     this.turnBase ??= input;
     if (this.fromBase && !this.start) {
       this.collecting = false;
@@ -311,6 +448,7 @@ class Parser {
     // Growth across a compaction means nothing; the next request starts a new base.
     this.turnBase = null;
     this.lastTotal = null;
+    this.contextUsed = null;
     this.request += 2;
     this.ledger = new Map();
     this.compaction = { place, tallies: null };
@@ -324,16 +462,11 @@ class Parser {
     const { path, start, end } = base.place;
     base.place = null;
     try {
-      const handle = await open(path, "r");
-      try {
-        const buffer = Buffer.allocUnsafe(end - start);
-        await handle.read(buffer, 0, buffer.length, start);
-        const history = JSON.parse(buffer.toString("utf8"))?.payload?.replacement_history;
-        for (const item of Array.isArray(history) ? history : []) {
-          if (item?.type === "message" && (item.role === "developer" || item.role === "user")) this.parts(item, false, tallies);
-        }
-      } finally {
-        await handle.close();
+      const parts: Buffer[] = [];
+      for await (const chunk of rolloutChunks(path, start, end)) parts.push(chunk);
+      const history = JSON.parse(Buffer.concat(parts).toString("utf8"))?.payload?.replacement_history;
+      for (const item of Array.isArray(history) ? history : []) {
+        if (item?.type === "message" && (item.role === "developer" || item.role === "user")) this.parts(item, false, tallies);
       }
     } catch {}
     base.tallies = new Map([...tallies].map(([key, t]) => [key, { tokens: t.tokens, copies: t.copies }]));
@@ -378,11 +511,24 @@ class Parser {
         compactions: latest.compactions,
       },
       contextWindow: this.contextWindow,
+      contextUsed: this.contextUsed,
       agents,
       skillsCatalog,
       historyMissing: !this.fromBase,
       recentTurns: activity.turns,
+      recentTurnIds: activity.ids,
       turnCount: activity.count,
+      modelUsage: {
+        models: [...this.tokensByModel.values()],
+        incomplete: !this.fromBase || this.usageIncomplete,
+      },
+      subagentUsage: new Map([...this.tokensByAncestorTurn].map(([id, usage]) => [id, {
+        name: this.agentName,
+        models: usage.models.length ? [...usage.models] : [{
+          model: usage.settings?.model ?? null, effort: usage.settings?.effort ?? null, tokens: null,
+        }],
+        incomplete: !this.fromBase || usage.incomplete,
+      }])),
       latestTotal: this.lastTotal,
       growth: this.deltas.length
         ? { perMessage: Math.round(this.deltas.reduce((sum, d) => sum + d, 0) / this.deltas.length), samples: this.deltas.length }
@@ -398,25 +544,54 @@ type Segment = { path: string; end: number | null };
 const MAX_FIRST_LINE = 64 * 1024 * 1024;
 const MAX_SEGMENTS = 64;
 
-async function firstLine(path: string): Promise<any> {
-  const handle = await open(path, "r");
+const compressed = (path: string) => path.endsWith(".zst");
+
+// Codex can archive a rollout as .jsonl.zst before its database path catches up.
+export async function readableRolloutPath(path: string): Promise<string> {
+  if (compressed(path) || await stat(path).catch(() => null)) return path;
+  const archive = `${path}.zst`;
+  return await stat(archive).catch(() => null) ? archive : path;
+}
+
+// History offsets are measured in JSONL bytes, even after a segment is compressed.
+async function* rolloutChunks(path: string, start: number, end: number | null, highWaterMark = 256 * 1024): AsyncGenerator<Buffer> {
+  if (end === Infinity) end = null;
+  if (end !== null && end <= start) return;
+  if (!compressed(path)) {
+    yield* createReadStream(path, { start, ...(end === null ? {} : { end: end - 1 }), highWaterMark });
+    return;
+  }
+  if (!zlib.createZstdDecompress) throw new Error("Reading compressed Codex histories requires Node.js 22.15 or newer");
+  const source = createReadStream(path);
+  const decoder = zlib.createZstdDecompress();
+  source.on("error", (error) => decoder.destroy(error));
+  let offset = 0;
   try {
-    const parts: Buffer[] = [];
-    const chunk = Buffer.alloc(256 * 1024);
-    for (let position = 0; position < MAX_FIRST_LINE; ) {
-      const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
-      if (bytesRead === 0) break;
-      const data = chunk.subarray(0, bytesRead);
+    for await (const chunk of source.pipe(decoder)) {
+      const data: Buffer = chunk;
+      const limit = end === null ? data.length : Math.min(data.length, end - offset);
+      const skip = Math.max(0, start - offset);
+      if (skip < limit) yield data.subarray(skip, limit);
+      offset += data.length;
+      if (end !== null && offset >= end) break;
+    }
+  } finally {
+    source.destroy();
+    decoder.destroy();
+  }
+}
+
+async function firstLine(path: string): Promise<any> {
+  const parts: Buffer[] = [];
+  try {
+    for await (const data of rolloutChunks(path, 0, MAX_FIRST_LINE)) {
       const newline = data.indexOf(NEWLINE);
-      parts.push(Buffer.from(newline < 0 ? data : data.subarray(0, newline)));
+      parts.push(newline < 0 ? data : data.subarray(0, newline));
       if (newline >= 0) break;
-      position += bytesRead;
     }
     return JSON.parse(Buffer.concat(parts).toString("utf8"));
   } catch {
     return null;
-  } finally {
-    await handle.close();
   }
 }
 
@@ -446,7 +621,7 @@ async function findSegment(threadId: string, segmentId: string, near: string): P
   const known = segmentPaths.get(key);
   if (known && (await stat(known).catch(() => null))) return known;
   const suffix = segmentId === threadId ? `-${threadId}.jsonl` : `-${threadId}_${segmentId}.jsonl`;
-  const match = (name: string) => name.startsWith("rollout-") && name.endsWith(suffix);
+  const match = (name: string) => name.startsWith("rollout-") && (name.endsWith(suffix) || name.endsWith(`${suffix}.zst`));
   const nearby = (await readdir(near).catch(() => [] as string[])).find(match);
   let path = nearby ? join(near, nearby) : null;
   for (const root of [join(codexHome(), "sessions"), join(codexHome(), "archived_sessions")]) {
@@ -459,8 +634,9 @@ async function findSegment(threadId: string, segmentId: string, near: string): P
 async function segmentChain(threadId: string, latest: string): Promise<{ segments: Segment[]; fromBase: boolean }> {
   const segments: Segment[] = [{ path: latest, end: null }];
   for (let current = latest; segments.length <= MAX_SEGMENTS; ) {
-    const base = (await firstLine(current))?.payload?.history_base;
-    if (typeof base?.thread_id !== "string") return { segments, fromBase: true };
+    const meta = await firstLine(current);
+    const base = meta?.payload?.history_base;
+    if (typeof base?.thread_id !== "string") return { segments, fromBase: meta?.type === "session_meta" };
     const previous = await findSegment(threadId, base.thread_id, dirname(current));
     if (!previous) return { segments, fromBase: false };
     segments.unshift({ path: previous, end: typeof base.end_byte_offset === "number" ? base.end_byte_offset : Infinity });
@@ -476,62 +652,51 @@ const BIG_LINE = 4 * 1024 * 1024;
 // Feeds every complete line in [from, end) to the parser; returns the offset just past the
 // last complete line.
 async function scan(path: string, from: number, end: number | null, parser: Parser): Promise<number> {
-  const handle = await open(path, "r");
-  try {
-    // Refreshes usually read a few KB; size the buffer to what is there.
-    const available = (end ?? (await handle.stat()).size) - from;
-    const chunk = Buffer.allocUnsafe(Math.min(CHUNK, Math.max(MIN_CHUNK, available)));
-    let position = from;
-    let lineStart = from;
-    let parts: Buffer[] = [];
-    let pending = 0;
-    let skipping = false;
-    let placing = false;
-    let skippedActivity = false;
-    for (;;) {
-      const want = end === null ? chunk.length : Math.min(chunk.length, end - position);
-      if (want <= 0) break;
-      const { bytesRead } = await handle.read(chunk, 0, want, position);
-      if (bytesRead === 0) break;
-      const data = chunk.subarray(0, bytesRead);
-      let start = 0;
-      for (let newline = data.indexOf(NEWLINE); newline >= 0; newline = data.indexOf(NEWLINE, start)) {
-        const place = { path, start: lineStart, end: position + newline };
-        if (placing) parser.compacted(place);
-        else if (skippedActivity) parser.skippedActivity();
-        else if (!skipping) {
-          const piece = data.subarray(start, newline);
-          parser.feed(parts.length ? Buffer.concat([...parts, piece]) : piece, place);
-        }
-        parts = [];
-        pending = 0;
-        skipping = false;
-        placing = false;
-        skippedActivity = false;
-        start = newline + 1;
-        lineStart = position + start;
+  const available = (end ?? (await stat(path)).size) - from;
+  const chunkSize = Math.min(CHUNK, Math.max(MIN_CHUNK, available));
+  let position = from;
+  let lineStart = from;
+  let parts: Buffer[] = [];
+  let pending = 0;
+  let skipping = false;
+  let placing = false;
+  let skippedActivity = false;
+  for await (const data of rolloutChunks(path, from, end, chunkSize)) {
+    let start = 0;
+    for (let newline = data.indexOf(NEWLINE); newline >= 0; newline = data.indexOf(NEWLINE, start)) {
+      const place = { path, start: lineStart, end: position + newline };
+      if (placing) parser.compacted(place);
+      else if (skippedActivity) parser.skippedActivity();
+      else if (!skipping) {
+        const piece = data.subarray(start, newline);
+        parser.feed(parts.length ? Buffer.concat([...parts, piece]) : piece, place);
       }
-      if (start < bytesRead && !skipping) {
-        parts.push(Buffer.from(data.subarray(start)));
-        pending += bytesRead - start;
-        // Huge lines are mostly tool output or compactions; stop buffering one once its head says so.
-        const want = pending > BIG_LINE ? parser.wants(Buffer.concat(parts.slice(0, 2), HEAD_BYTES)) : "keep";
-        if (want !== "keep") {
-          skipping = true;
-          placing = want === "place";
-          skippedActivity = want === "activity";
-          parts = [];
-        }
-      }
-      position += bytesRead;
+      parts = [];
+      pending = 0;
+      skipping = false;
+      placing = false;
+      skippedActivity = false;
+      start = newline + 1;
+      lineStart = position + start;
     }
-    return lineStart;
-  } finally {
-    await handle.close();
+    if (start < data.length && !skipping) {
+      parts.push(data.subarray(start));
+      pending += data.length - start;
+      // Huge lines are mostly tool output or compactions; stop buffering one once its head says so.
+      const want = pending > BIG_LINE ? parser.wants(Buffer.concat(parts.slice(0, 2), HEAD_BYTES)) : "keep";
+      if (want !== "keep") {
+        skipping = true;
+        placing = want === "place";
+        skippedActivity = want === "activity";
+        parts = [];
+      }
+    }
+    position += data.length;
   }
+  return lineStart;
 }
 
-type Entry = { parser: Parser; done: Segment[]; open: { path: string; offset: number } | null };
+type Entry = { parser: Parser; done: Segment[]; open: { path: string; offset: number; archiveStamp?: number } | null };
 
 const MAX_THREADS = 8;
 const entries = new Map<string, Entry>();
@@ -547,11 +712,15 @@ async function resumeAt(entry: Entry, segments: Segment[], fromBase: boolean): P
   }
   const next = segments[at];
   if (next?.path !== entry.open.path) return -1;
+  if (compressed(next.path) && next.end === null) {
+    return (await stat(next.path)).mtimeMs === entry.open.archiveStamp ? at + 1 : -1;
+  }
   const size = next.end ?? (await stat(next.path)).size;
   return size >= entry.open.offset ? at : -1;
 }
 
 async function update(threadId: string, path: string, options: RolloutOptions): Promise<Rollout> {
+  path = await readableRolloutPath(path);
   const { segments, fromBase } = await segmentChain(threadId, path);
   let entry = entries.get(threadId);
   let at = entry ? await resumeAt(entry, segments, fromBase) : -1;
@@ -569,7 +738,10 @@ async function update(threadId: string, path: string, options: RolloutOptions): 
     for (const segment of segments.slice(at)) {
       const from = entry.open?.path === segment.path ? entry.open.offset : 0;
       const offset = await scan(segment.path, from, segment.end, entry.parser);
-      if (segment.end === null) entry.open = { path: segment.path, offset };
+      if (segment.end === null) {
+        const archiveStamp = compressed(segment.path) ? (await stat(segment.path)).mtimeMs : undefined;
+        entry.open = { path: segment.path, offset, archiveStamp };
+      }
       else {
         entry.done.push(segment);
         entry.open = null;

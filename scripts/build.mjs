@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 const author = { name: "Dmitry Nehaychik", url: "https://github.com/nnixaa" };
 const pkg = JSON.parse(await readFile("package.json", "utf8"));
 const homepage = pkg.repository.url.replace(/\.git$/, "");
+const displayName = "ShowMeTheTokens";
 
 const args = process.argv.slice(2);
 const outArg = args[args.indexOf("--out") + 1];
@@ -55,7 +56,7 @@ const manifest = {
   license: "MIT",
   mcpServers: "./.mcp.json",
   interface: {
-    displayName: "Context Dev",
+    displayName,
     shortDescription: "What fills your thread's context, and what to fix",
     longDescription:
       "Breaks down a thread's context: the conversation, tools, the skills catalog, AGENTS.md files and Codex's own instructions. Flags what wastes it, such as a full or resent skills catalog, duplicate skills and AGENTS.md cut off by the size limit, estimates how many messages are left before Codex compacts the thread, and lists every skill with its cost and last use so you can turn unused ones off.",
@@ -65,7 +66,7 @@ const manifest = {
     capabilities: ["Interactive", "Read", "Write"],
     composerIcon: "./assets/icon.svg",
     logo: "./assets/icon.svg",
-    defaultPrompt: ["@Context Dev what is using my context?"],
+    defaultPrompt: [`@${displayName} what is using my context?`],
   },
 };
 const mcp = { mcpServers: { context_dev: { command: "node", args: ["./dist/server.js"], cwd: "." } } };

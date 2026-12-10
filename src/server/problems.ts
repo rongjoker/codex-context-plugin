@@ -3,7 +3,7 @@
 import type { ContextSnapshot, Problem } from "../types.js";
 import { catalogFull } from "./skills.js";
 
-type Input = Pick<ContextSnapshot, "now" | "contextWindow" | "agents" | "skills">;
+type Input = Pick<ContextSnapshot, "now" | "contextWindow" | "contextUsed" | "agents" | "skills">;
 type Ranked = Problem & { weight: number };
 
 const CONTEXT_FULL = 0.75;
@@ -18,21 +18,22 @@ const int = (n: number) => n.toLocaleString("en-US");
 const perRequest = (tokens: number) => `${k(tokens)} / request`;
 const list = (names: string[]) => (names.length < 3 ? names.join(" and ") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
 
-function contextFull({ now, contextWindow }: Input): Ranked | null {
-  if (!now || !contextWindow) return null;
-  const used = now.inputTokens / contextWindow;
+function contextFull({ now, contextWindow, contextUsed }: Input): Ranked | null {
+  const tokens = contextUsed === undefined ? now?.inputTokens ?? null : contextUsed;
+  if (tokens === null || !contextWindow) return null;
+  const used = tokens / contextWindow;
   if (used < CONTEXT_FULL) return null;
   return {
     id: "context-full",
     severity: "high",
-    title: `Context ${Math.round(used * 100)}% full`,
+    title: `Context ${100 - Math.round(100 - used * 100)}% full`,
     cost: null,
     tip: "Wrap up and continue in a new thread",
-    why: `${k(now.inputTokens)} of ${k(contextWindow)} in use. Near the limit Codex compacts the thread and keeps only a summary, so earlier details can get lost.`,
-    evidence: `The latest request used ${int(now.inputTokens)} of ${int(contextWindow)} tokens. Warning at 75% is our threshold.`,
+    why: `${k(tokens)} of ${k(contextWindow)} in use. Near the limit Codex compacts the thread and keeps only a summary, so earlier details can get lost.`,
+    evidence: `Codex recorded ${int(tokens)} of ${int(contextWindow)} tokens in use. Warning at 75% is our threshold.`,
     basis: "rule",
     panel: null,
-    weight: now.inputTokens,
+    weight: tokens,
   };
 }
 

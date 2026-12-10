@@ -38443,8 +38443,10 @@ async function modelLimits(model) {
 }
 
 // src/server/rollout.ts
-import { open as open2, readdir, stat as stat3 } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { readdir, stat as stat3 } from "node:fs/promises";
 import { dirname as dirname3, join as join5 } from "node:path";
+import * as zlib from "node:zlib";
 
 // src/server/activity.ts
 var DEFAULT_TURN_LIMIT = 5;
@@ -38452,6 +38454,32 @@ var LARGEST_ITEMS = 5;
 var PENDING_CALLS = 128;
 var PROMPT_TITLE_LENGTH = 96;
 var sentences = new Intl.Segmenter(void 0, { granularity: "sentence" });
+function sumKnown(a, b) {
+  return a === null || b === null ? null : a + b;
+}
+function addModelTotal(totals, entry) {
+  const previous = totals.get(entry.model);
+  totals.set(entry.model, previous ? {
+    model: entry.model,
+    tokens: previous.tokens + entry.tokens,
+    nonCachedTokens: sumKnown(previous.nonCachedTokens, entry.nonCachedTokens)
+  } : entry);
+}
+function addRequestUsage(models, settings, tokens, breakdown) {
+  const existing = models.findIndex((entry2) => entry2.model === settings.model && entry2.effort === settings.effort);
+  const previous = models[existing];
+  const before = previous?.breakdown;
+  const combined = previous ? before && breakdown && {
+    input: before.input + breakdown.input,
+    output: before.output + breakdown.output,
+    cachedInput: sumKnown(before.cachedInput, breakdown.cachedInput),
+    cacheWriteInput: sumKnown(before.cacheWriteInput, breakdown.cacheWriteInput),
+    reasoningOutput: sumKnown(before.reasoningOutput, breakdown.reasoningOutput)
+  } : breakdown;
+  const entry = { ...settings, tokens: (previous?.tokens ?? 0) + tokens, ...combined ? { breakdown: combined } : {} };
+  if (existing < 0) models.push(entry);
+  else models[existing] = entry;
+}
 function promptPreview(item, content) {
   for (const part of Array.isArray(content) ? content : []) {
     if (typeof part?.text !== "string") continue;
@@ -38499,21 +38527,23 @@ var RecentActivity = class {
   number = 0;
   previousInput = null;
   active = null;
-  activeId;
   finished = [];
   lastFinishedId;
   calls = /* @__PURE__ */ new Map();
   start(event, timestamp) {
     const id = event?.turn_id;
+    const rootId = event?.root_turn_id ?? event?.turn_attribution?.root_turn_id ?? event?.turn_attribution?.parent_turn_id ?? void 0;
     const startedAt = eventTime(event?.started_at, timestamp);
-    if (this.active && (this.activeId === void 0 || this.activeId === id)) {
-      this.activeId ??= id;
+    if (this.active && (this.active.id === void 0 || this.active.id === id)) {
+      this.active.id ??= id;
+      this.active.rootId ??= rootId;
       this.active.startedAt ??= startedAt;
       return;
     }
     this.finish("incomplete");
-    this.activeId = id;
     this.active = {
+      id,
+      rootId,
       number: ++this.number,
       status: "in-progress",
       startedAt,
@@ -38524,6 +38554,30 @@ var RecentActivity = class {
       largest: [],
       skippedItems: 0
     };
+  }
+  modelSettings(event, settings) {
+    if (!this.active || event.turn_id && this.active.id !== event.turn_id) this.start(event);
+    const turn = this.active;
+    turn.rootId = event.root_turn_id ?? turn.rootId;
+    turn.settings = settings;
+    if (!settings.model && !settings.effort) return;
+    const models = turn.models ??= [];
+    if (!models.some(({ model, effort }) => model === settings.model && effort === settings.effort)) models.push(settings);
+  }
+  get requestSettings() {
+    return this.active?.settings;
+  }
+  get ancestorTurnId() {
+    return this.active?.rootId === this.active?.id ? void 0 : this.active?.rootId;
+  }
+  addUsage(settings, tokens, breakdown) {
+    if (!this.active) this.start();
+    const usage = this.active.usage ??= { models: [], incomplete: false };
+    addRequestUsage(usage.models, settings, tokens, breakdown);
+    if (!settings.model || !breakdown) usage.incomplete = true;
+  }
+  markUsageIncomplete() {
+    if (this.active) (this.active.usage ??= { models: [], incomplete: false }).incomplete = true;
   }
   request(input2) {
     if (!this.active) this.start();
@@ -38578,10 +38632,9 @@ var RecentActivity = class {
     if (id !== void 0 && id === this.lastFinishedId) return;
     if (!this.active && (validTime(event?.duration_ms) || validTime(event?.started_at))) this.start(event);
     const turn = this.active;
-    if (!turn || id && this.activeId && id !== this.activeId) return;
-    this.lastFinishedId = id ?? this.activeId;
+    if (!turn || id && turn.id && id !== turn.id) return;
+    this.lastFinishedId = id ?? turn.id;
     this.active = null;
-    this.activeId = void 0;
     turn.status = status;
     turn.startedAt ??= eventTime(event?.started_at);
     if (validTime(event?.duration_ms)) turn.durationMs = event.duration_ms;
@@ -38590,7 +38643,7 @@ var RecentActivity = class {
       if (endedAt !== null && endedAt >= turn.startedAt) turn.durationMs = endedAt - turn.startedAt;
     }
     if (turn.inputTokens !== null) this.previousInput = turn.inputTokens;
-    if (turn.inputTokens === null && !turn.prompt && !turn.compacted && !turn.largest.length && !turn.skippedItems && turn.startedAt == null && turn.durationMs == null) return;
+    if (turn.inputTokens === null && !turn.prompt && !turn.models && !turn.usage && !turn.compacted && !turn.largest.length && !turn.skippedItems && turn.startedAt == null && turn.durationMs == null) return;
     this.finished.push(turn);
   }
   result(limit = DEFAULT_TURN_LIMIT, includePrompts = false) {
@@ -38598,11 +38651,14 @@ var RecentActivity = class {
     const turns = this.finished.slice(Math.max(0, this.finished.length - (limit - reserved))).reverse();
     if (this.active) turns.unshift(this.active);
     return {
-      turns: turns.map(({ prompt, ...turn }) => ({
+      turns: turns.map(({ prompt, id, rootId, settings, ...turn }) => ({
         ...turn,
         largest: [...turn.largest],
+        ...turn.models ? { models: [...turn.models] } : {},
+        ...turn.usage ? { usage: { ...turn.usage, models: [...turn.usage.models] } } : {},
         ...includePrompts && prompt ? { prompt } : {}
       })),
+      ids: turns.map((turn) => turn.id),
       count: this.finished.length + reserved
     };
   }
@@ -38644,9 +38700,9 @@ function agentsFromMessage(part) {
   const newline = part.indexOf("\n");
   const header = newline < 0 ? part : part.slice(0, newline);
   const directory = header.startsWith(`${AGENTS_HEADER} for `) ? header.slice(AGENTS_HEADER.length + 5) : null;
-  const open5 = part.indexOf("<INSTRUCTIONS>\n");
+  const open4 = part.indexOf("<INSTRUCTIONS>\n");
   const close = part.lastIndexOf("\n</INSTRUCTIONS>");
-  let text = open5 >= 0 && close > open5 ? part.slice(open5 + 15, close) : "";
+  let text = open4 >= 0 && close > open4 ? part.slice(open4 + 15, close) : "";
   if (text.startsWith(REPLACED)) text = text.slice(REPLACED.length);
   return { text: text === REMOVED ? "" : text, directory };
 }
@@ -38665,6 +38721,13 @@ var HEAD_BYTES = 256;
 var HEAD = /"type":"([a-z_]+)","payload":\{(?:"type":"([a-z_]+)")?/;
 var ROLE = /"role":"([a-z]+)"/;
 var TAG_TEXT = ['"text":"<', `"text":"${AGENTS_HEADER}`].map((tag) => Buffer.from(tag));
+function tokenNumber(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+function tokenSubset(value, total2) {
+  const tokens = tokenNumber(value);
+  return tokens !== null && tokens <= total2 ? tokens : null;
+}
 var Parser = class {
   constructor(fromBase) {
     this.fromBase = fromBase;
@@ -38685,6 +38748,7 @@ var Parser = class {
   compaction = null;
   latest = null;
   contextWindow = null;
+  contextUsed = null;
   firstSystemTokens = null;
   systemTokens = 0;
   world = null;
@@ -38695,6 +38759,13 @@ var Parser = class {
   // context size the current turn grows from
   deltas = [];
   activity = new RecentActivity();
+  tokensByModel = /* @__PURE__ */ new Map();
+  tokensByAncestorTurn = /* @__PURE__ */ new Map();
+  agentName = null;
+  cumulativeTokens = null;
+  loggedRequestModel = null;
+  tokensSinceCumulative = 0;
+  usageIncomplete = false;
   route(head) {
     const match = HEAD.exec(head);
     if (!match) return "parse";
@@ -38710,6 +38781,8 @@ var Parser = class {
       case "event_msg":
         return payloadType === "token_count" || payloadType === "task_started" || payloadType === "task_complete" || payloadType === "turn_aborted" ? "parse" : "skip";
       case "session_meta":
+      case "turn_context":
+      case "token_usage_record":
       case "world_state":
         return "parse";
       case "compacted":
@@ -38742,12 +38815,27 @@ var Parser = class {
     switch (record3?.type) {
       case "session_meta":
         return this.meta(payload);
+      case "turn_context":
+        this.activity.modelSettings(payload ?? {}, {
+          model: typeof payload?.model === "string" && payload.model ? payload.model : null,
+          effort: typeof payload?.effort === "string" && payload.effort ? payload.effort : null
+        });
+        this.ancestorUsage();
+        return;
+      case "token_usage_record": {
+        const cumulative = tokenNumber(payload?.thread_token_usage?.total_tokens);
+        this.loggedRequestModel = typeof payload?.model === "string" && payload.model && cumulative !== null ? { model: payload.model, cumulative } : null;
+        return;
+      }
       case "response_item":
         return this.item(payload);
       case "event_msg":
         if (payload?.type === "token_count") this.tokenCount(payload.info);
-        else if (payload?.type === "task_started") this.activity.start(payload, record3.timestamp);
-        else if (payload?.type === "task_complete") {
+        else if (payload?.type === "task_started") {
+          this.loggedRequestModel = null;
+          this.activity.start(payload, record3.timestamp);
+          this.ancestorUsage();
+        } else if (payload?.type === "task_complete") {
           this.turnEnd();
           this.activity.finish("finished", payload, record3.timestamp);
         } else if (payload?.type === "turn_aborted") this.activity.finish("interrupted", payload, record3.timestamp);
@@ -38757,6 +38845,7 @@ var Parser = class {
     }
   }
   meta(payload) {
+    if (typeof payload?.agent_nickname === "string" && payload.agent_nickname.trim()) this.agentName = payload.agent_nickname;
     const base = payload?.base_instructions;
     const text = typeof base === "string" ? base : typeof base?.text === "string" ? base.text : null;
     if (text === null) return;
@@ -38813,13 +38902,93 @@ var Parser = class {
     this.collecting = false;
     this.request++;
   }
+  modelTokens(model, tokens, cachedInput = null) {
+    if (tokens <= 0) return;
+    addModelTotal(this.tokensByModel, { model, tokens, nonCachedTokens: cachedInput === null ? null : tokens - cachedInput });
+    if (model === null) this.usageIncomplete = true;
+  }
+  ancestorUsage() {
+    const rootId = this.activity.ancestorTurnId;
+    if (!rootId) return;
+    let usage = this.tokensByAncestorTurn.get(rootId);
+    if (!usage) {
+      usage = { models: [], incomplete: false };
+      this.tokensByAncestorTurn.set(rootId, usage);
+    }
+    usage.settings = this.activity.requestSettings ?? usage.settings;
+    return usage;
+  }
+  requestTokens(model, tokens, breakdown) {
+    if (tokens <= 0) return;
+    this.modelTokens(model, tokens, breakdown?.cachedInput);
+    const settings = { model, effort: this.activity.requestSettings?.effort ?? null };
+    this.activity.addUsage(settings, tokens, breakdown);
+    const usage = this.ancestorUsage();
+    if (!usage) return;
+    addRequestUsage(usage.models, settings, tokens, breakdown);
+    if (!model || !breakdown) usage.incomplete = true;
+  }
+  markUsageIncomplete() {
+    this.usageIncomplete = true;
+    this.activity.markUsageIncomplete();
+    const usage = this.ancestorUsage();
+    if (usage) usage.incomplete = true;
+  }
+  recordUsage(info) {
+    const last = info?.last_token_usage;
+    const input2 = tokenNumber(last?.input_tokens);
+    const output2 = tokenNumber(last?.output_tokens);
+    const request = input2 !== null && output2 !== null ? input2 + output2 : null;
+    const total2 = tokenNumber(info?.total_token_usage?.total_tokens);
+    const logged = this.loggedRequestModel;
+    const model = logged && logged.cumulative === total2 ? logged.model : this.activity.requestSettings?.model ?? null;
+    this.loggedRequestModel = null;
+    const breakdown = input2 !== null && output2 !== null ? {
+      input: input2,
+      output: output2,
+      cachedInput: tokenSubset(last.cached_input_tokens, input2),
+      cacheWriteInput: tokenSubset(last.cache_write_input_tokens, input2),
+      reasoningOutput: info.last_usage_includes_reasoning === false ? null : tokenSubset(last.reasoning_output_tokens, output2)
+    } : void 0;
+    if (total2 === null) {
+      if (request !== null) {
+        this.requestTokens(model, request, breakdown);
+        this.tokensSinceCumulative += request;
+      } else if (last) this.markUsageIncomplete();
+      return;
+    }
+    const previous = this.cumulativeTokens;
+    const counted = this.tokensSinceCumulative;
+    this.cumulativeTokens = total2;
+    this.tokensSinceCumulative = 0;
+    if (previous === null || total2 < previous) {
+      const added2 = Math.min(Math.max(0, total2 - counted), request ?? 0);
+      this.requestTokens(model, added2, added2 === request ? breakdown : void 0);
+      if (total2 !== added2 + counted || previous !== null) this.markUsageIncomplete();
+      return;
+    }
+    const added = total2 - previous - counted;
+    if (added <= 0) return;
+    const observed = request !== null && added >= request ? request : 0;
+    this.requestTokens(model, observed, breakdown);
+    if (added > observed) {
+      this.modelTokens(null, added - observed);
+      this.markUsageIncomplete();
+    }
+  }
   tokenCount(info) {
+    this.recordUsage(info);
     if (typeof info?.model_context_window === "number") this.contextWindow = info.model_context_window;
-    const input2 = info?.last_token_usage?.input_tokens;
+    const usage = info?.last_token_usage;
+    const total2 = usage?.total_tokens;
+    const hasTotal = typeof total2 === "number" && Number.isFinite(total2) && total2 >= 0;
+    if (hasTotal) this.contextUsed = total2;
+    const input2 = usage?.input_tokens;
     if (typeof input2 !== "number" || input2 <= 0) return;
     this.activity.request(input2);
-    const output2 = info?.last_token_usage?.output_tokens;
+    const output2 = usage?.output_tokens;
     this.lastTotal = input2 + (typeof output2 === "number" ? output2 : 0);
+    if (!hasTotal) this.contextUsed = this.lastTotal;
     this.turnBase ??= input2;
     if (this.fromBase && !this.start) {
       this.collecting = false;
@@ -38862,6 +39031,7 @@ var Parser = class {
     this.activity.compacted();
     this.turnBase = null;
     this.lastTotal = null;
+    this.contextUsed = null;
     this.request += 2;
     this.ledger = /* @__PURE__ */ new Map();
     this.compaction = { place, tallies: null };
@@ -38874,16 +39044,11 @@ var Parser = class {
     const { path, start, end } = base.place;
     base.place = null;
     try {
-      const handle = await open2(path, "r");
-      try {
-        const buffer = Buffer.allocUnsafe(end - start);
-        await handle.read(buffer, 0, buffer.length, start);
-        const history = JSON.parse(buffer.toString("utf8"))?.payload?.replacement_history;
-        for (const item of Array.isArray(history) ? history : []) {
-          if (item?.type === "message" && (item.role === "developer" || item.role === "user")) this.parts(item, false, tallies);
-        }
-      } finally {
-        await handle.close();
+      const parts = [];
+      for await (const chunk of rolloutChunks(path, start, end)) parts.push(chunk);
+      const history = JSON.parse(Buffer.concat(parts).toString("utf8"))?.payload?.replacement_history;
+      for (const item of Array.isArray(history) ? history : []) {
+        if (item?.type === "message" && (item.role === "developer" || item.role === "user")) this.parts(item, false, tallies);
       }
     } catch {
     }
@@ -38925,11 +39090,26 @@ var Parser = class {
         compactions: latest.compactions
       },
       contextWindow: this.contextWindow,
+      contextUsed: this.contextUsed,
       agents,
       skillsCatalog,
       historyMissing: !this.fromBase,
       recentTurns: activity.turns,
+      recentTurnIds: activity.ids,
       turnCount: activity.count,
+      modelUsage: {
+        models: [...this.tokensByModel.values()],
+        incomplete: !this.fromBase || this.usageIncomplete
+      },
+      subagentUsage: new Map([...this.tokensByAncestorTurn].map(([id, usage]) => [id, {
+        name: this.agentName,
+        models: usage.models.length ? [...usage.models] : [{
+          model: usage.settings?.model ?? null,
+          effort: usage.settings?.effort ?? null,
+          tokens: null
+        }],
+        incomplete: !this.fromBase || usage.incomplete
+      }])),
       latestTotal: this.lastTotal,
       growth: this.deltas.length ? { perMessage: Math.round(this.deltas.reduce((sum, d2) => sum + d2, 0) / this.deltas.length), samples: this.deltas.length } : null
     };
@@ -38937,25 +39117,49 @@ var Parser = class {
 };
 var MAX_FIRST_LINE = 64 * 1024 * 1024;
 var MAX_SEGMENTS = 64;
-async function firstLine(path) {
-  const handle = await open2(path, "r");
+var compressed = (path) => path.endsWith(".zst");
+async function readableRolloutPath(path) {
+  if (compressed(path) || await stat3(path).catch(() => null)) return path;
+  const archive = `${path}.zst`;
+  return await stat3(archive).catch(() => null) ? archive : path;
+}
+async function* rolloutChunks(path, start, end, highWaterMark = 256 * 1024) {
+  if (end === Infinity) end = null;
+  if (end !== null && end <= start) return;
+  if (!compressed(path)) {
+    yield* createReadStream(path, { start, ...end === null ? {} : { end: end - 1 }, highWaterMark });
+    return;
+  }
+  if (!zlib.createZstdDecompress) throw new Error("Reading compressed Codex histories requires Node.js 22.15 or newer");
+  const source = createReadStream(path);
+  const decoder = zlib.createZstdDecompress();
+  source.on("error", (error62) => decoder.destroy(error62));
+  let offset = 0;
   try {
-    const parts = [];
-    const chunk = Buffer.alloc(256 * 1024);
-    for (let position = 0; position < MAX_FIRST_LINE; ) {
-      const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
-      if (bytesRead === 0) break;
-      const data = chunk.subarray(0, bytesRead);
+    for await (const chunk of source.pipe(decoder)) {
+      const data = chunk;
+      const limit = end === null ? data.length : Math.min(data.length, end - offset);
+      const skip = Math.max(0, start - offset);
+      if (skip < limit) yield data.subarray(skip, limit);
+      offset += data.length;
+      if (end !== null && offset >= end) break;
+    }
+  } finally {
+    source.destroy();
+    decoder.destroy();
+  }
+}
+async function firstLine(path) {
+  const parts = [];
+  try {
+    for await (const data of rolloutChunks(path, 0, MAX_FIRST_LINE)) {
       const newline = data.indexOf(NEWLINE);
-      parts.push(Buffer.from(newline < 0 ? data : data.subarray(0, newline)));
+      parts.push(newline < 0 ? data : data.subarray(0, newline));
       if (newline >= 0) break;
-      position += bytesRead;
     }
     return JSON.parse(Buffer.concat(parts).toString("utf8"));
   } catch {
     return null;
-  } finally {
-    await handle.close();
   }
 }
 async function findFile(dir, match) {
@@ -38981,7 +39185,7 @@ async function findSegment(threadId, segmentId, near) {
   const known = segmentPaths.get(key);
   if (known && await stat3(known).catch(() => null)) return known;
   const suffix = segmentId === threadId ? `-${threadId}.jsonl` : `-${threadId}_${segmentId}.jsonl`;
-  const match = (name) => name.startsWith("rollout-") && name.endsWith(suffix);
+  const match = (name) => name.startsWith("rollout-") && (name.endsWith(suffix) || name.endsWith(`${suffix}.zst`));
   const nearby = (await readdir(near).catch(() => [])).find(match);
   let path = nearby ? join5(near, nearby) : null;
   for (const root of [join5(codexHome(), "sessions"), join5(codexHome(), "archived_sessions")]) {
@@ -38993,8 +39197,9 @@ async function findSegment(threadId, segmentId, near) {
 async function segmentChain(threadId, latest) {
   const segments = [{ path: latest, end: null }];
   for (let current = latest; segments.length <= MAX_SEGMENTS; ) {
-    const base = (await firstLine(current))?.payload?.history_base;
-    if (typeof base?.thread_id !== "string") return { segments, fromBase: true };
+    const meta3 = await firstLine(current);
+    const base = meta3?.payload?.history_base;
+    if (typeof base?.thread_id !== "string") return { segments, fromBase: meta3?.type === "session_meta" };
     const previous = await findSegment(threadId, base.thread_id, dirname3(current));
     if (!previous) return { segments, fromBase: false };
     segments.unshift({ path: previous, end: typeof base.end_byte_offset === "number" ? base.end_byte_offset : Infinity });
@@ -39006,57 +39211,47 @@ var CHUNK = 8 * 1024 * 1024;
 var MIN_CHUNK = 64 * 1024;
 var BIG_LINE = 4 * 1024 * 1024;
 async function scan(path, from, end, parser) {
-  const handle = await open2(path, "r");
-  try {
-    const available = (end ?? (await handle.stat()).size) - from;
-    const chunk = Buffer.allocUnsafe(Math.min(CHUNK, Math.max(MIN_CHUNK, available)));
-    let position = from;
-    let lineStart = from;
-    let parts = [];
-    let pending = 0;
-    let skipping = false;
-    let placing = false;
-    let skippedActivity = false;
-    for (; ; ) {
-      const want = end === null ? chunk.length : Math.min(chunk.length, end - position);
-      if (want <= 0) break;
-      const { bytesRead } = await handle.read(chunk, 0, want, position);
-      if (bytesRead === 0) break;
-      const data = chunk.subarray(0, bytesRead);
-      let start = 0;
-      for (let newline = data.indexOf(NEWLINE); newline >= 0; newline = data.indexOf(NEWLINE, start)) {
-        const place = { path, start: lineStart, end: position + newline };
-        if (placing) parser.compacted(place);
-        else if (skippedActivity) parser.skippedActivity();
-        else if (!skipping) {
-          const piece = data.subarray(start, newline);
-          parser.feed(parts.length ? Buffer.concat([...parts, piece]) : piece, place);
-        }
-        parts = [];
-        pending = 0;
-        skipping = false;
-        placing = false;
-        skippedActivity = false;
-        start = newline + 1;
-        lineStart = position + start;
+  const available = (end ?? (await stat3(path)).size) - from;
+  const chunkSize = Math.min(CHUNK, Math.max(MIN_CHUNK, available));
+  let position = from;
+  let lineStart = from;
+  let parts = [];
+  let pending = 0;
+  let skipping = false;
+  let placing = false;
+  let skippedActivity = false;
+  for await (const data of rolloutChunks(path, from, end, chunkSize)) {
+    let start = 0;
+    for (let newline = data.indexOf(NEWLINE); newline >= 0; newline = data.indexOf(NEWLINE, start)) {
+      const place = { path, start: lineStart, end: position + newline };
+      if (placing) parser.compacted(place);
+      else if (skippedActivity) parser.skippedActivity();
+      else if (!skipping) {
+        const piece = data.subarray(start, newline);
+        parser.feed(parts.length ? Buffer.concat([...parts, piece]) : piece, place);
       }
-      if (start < bytesRead && !skipping) {
-        parts.push(Buffer.from(data.subarray(start)));
-        pending += bytesRead - start;
-        const want2 = pending > BIG_LINE ? parser.wants(Buffer.concat(parts.slice(0, 2), HEAD_BYTES)) : "keep";
-        if (want2 !== "keep") {
-          skipping = true;
-          placing = want2 === "place";
-          skippedActivity = want2 === "activity";
-          parts = [];
-        }
-      }
-      position += bytesRead;
+      parts = [];
+      pending = 0;
+      skipping = false;
+      placing = false;
+      skippedActivity = false;
+      start = newline + 1;
+      lineStart = position + start;
     }
-    return lineStart;
-  } finally {
-    await handle.close();
+    if (start < data.length && !skipping) {
+      parts.push(data.subarray(start));
+      pending += data.length - start;
+      const want = pending > BIG_LINE ? parser.wants(Buffer.concat(parts.slice(0, 2), HEAD_BYTES)) : "keep";
+      if (want !== "keep") {
+        skipping = true;
+        placing = want === "place";
+        skippedActivity = want === "activity";
+        parts = [];
+      }
+    }
+    position += data.length;
   }
+  return lineStart;
 }
 var MAX_THREADS = 8;
 var entries = /* @__PURE__ */ new Map();
@@ -39069,10 +39264,14 @@ async function resumeAt(entry, segments, fromBase) {
   }
   const next = segments[at];
   if (next?.path !== entry.open.path) return -1;
+  if (compressed(next.path) && next.end === null) {
+    return (await stat3(next.path)).mtimeMs === entry.open.archiveStamp ? at + 1 : -1;
+  }
   const size = next.end ?? (await stat3(next.path)).size;
   return size >= entry.open.offset ? at : -1;
 }
 async function update(threadId, path, options) {
+  path = await readableRolloutPath(path);
   const { segments, fromBase } = await segmentChain(threadId, path);
   let entry = entries.get(threadId);
   let at = entry ? await resumeAt(entry, segments, fromBase) : -1;
@@ -39090,8 +39289,10 @@ async function update(threadId, path, options) {
     for (const segment of segments.slice(at)) {
       const from = entry.open?.path === segment.path ? entry.open.offset : 0;
       const offset = await scan(segment.path, from, segment.end, entry.parser);
-      if (segment.end === null) entry.open = { path: segment.path, offset };
-      else {
+      if (segment.end === null) {
+        const archiveStamp = compressed(segment.path) ? (await stat3(segment.path)).mtimeMs : void 0;
+        entry.open = { path: segment.path, offset, archiveStamp };
+      } else {
         entry.done.push(segment);
         entry.open = null;
       }
@@ -39118,7 +39319,7 @@ function readRollout(threadId, path, options = {}) {
 import { join as join7 } from "node:path";
 
 // src/server/skillusage.ts
-import { open as open3, readdir as readdir2, readFile as readFile3, stat as stat4 } from "node:fs/promises";
+import { open as open2, readdir as readdir2, readFile as readFile3, stat as stat4 } from "node:fs/promises";
 import { join as join6 } from "node:path";
 var DAYS = 30;
 var CHUNK2 = 8 * 1024 * 1024;
@@ -39169,7 +39370,7 @@ function scanLine(line, hits) {
   }
 }
 async function scanFrom(path, offset, hits) {
-  const handle = await open3(path, "r");
+  const handle = await open2(path, "r");
   try {
     let position = offset;
     let carry = Buffer.alloc(0);
@@ -39349,21 +39550,22 @@ var kb = (n) => `${Math.round(n / 1024)} KB`;
 var int2 = (n) => n.toLocaleString("en-US");
 var perRequest = (tokens) => `${k2(tokens)} / request`;
 var list = (names) => names.length < 3 ? names.join(" and ") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
-function contextFull({ now, contextWindow }) {
-  if (!now || !contextWindow) return null;
-  const used = now.inputTokens / contextWindow;
+function contextFull({ now, contextWindow, contextUsed }) {
+  const tokens = contextUsed === void 0 ? now?.inputTokens ?? null : contextUsed;
+  if (tokens === null || !contextWindow) return null;
+  const used = tokens / contextWindow;
   if (used < CONTEXT_FULL) return null;
   return {
     id: "context-full",
     severity: "high",
-    title: `Context ${Math.round(used * 100)}% full`,
+    title: `Context ${100 - Math.round(100 - used * 100)}% full`,
     cost: null,
     tip: "Wrap up and continue in a new thread",
-    why: `${k2(now.inputTokens)} of ${k2(contextWindow)} in use. Near the limit Codex compacts the thread and keeps only a summary, so earlier details can get lost.`,
-    evidence: `The latest request used ${int2(now.inputTokens)} of ${int2(contextWindow)} tokens. Warning at 75% is our threshold.`,
+    why: `${k2(tokens)} of ${k2(contextWindow)} in use. Near the limit Codex compacts the thread and keeps only a summary, so earlier details can get lost.`,
+    evidence: `Codex recorded ${int2(tokens)} of ${int2(contextWindow)} tokens in use. Warning at 75% is our threshold.`,
     basis: "rule",
     panel: null,
-    weight: now.inputTokens
+    weight: tokens
   };
 }
 function agentsCut({ agents }) {
@@ -39561,6 +39763,53 @@ function compactionOf(rollout, configured, window2) {
   }
   return { limit, current, perMessage, samples: rollout?.growth?.samples ?? 0, messagesLeft };
 }
+async function sessionUsage(threadId, main) {
+  const totals = /* @__PURE__ */ new Map();
+  const subagentsByTurn = /* @__PURE__ */ new Map();
+  const visibleTurns = new Set(main?.recentTurnIds);
+  let incomplete = !main;
+  const add = (usage) => {
+    incomplete ||= usage.incomplete;
+    for (const model of usage.models) addModelTotal(totals, model);
+  };
+  if (main) add(main.modelUsage);
+  try {
+    const children = await query(`
+      with recursive descendants(id) as (
+        select child_thread_id from thread_spawn_edges where parent_thread_id = ?
+        union
+        select edge.child_thread_id from thread_spawn_edges edge join descendants d on edge.parent_thread_id = d.id
+      )
+      select d.id, t.rollout_path from descendants d left join threads t on t.id = d.id where d.id != ?
+    `, threadId, threadId);
+    const readings = await Promise.allSettled(children.map(async ({ id, rollout_path }) => {
+      if (!rollout_path) throw new Error("Subagent history is unavailable");
+      return readRollout(id, rollout_path, { turnLimit: 1 });
+    }));
+    for (const reading of readings) {
+      if (reading.status === "rejected") {
+        incomplete = true;
+        continue;
+      }
+      add(reading.value.modelUsage);
+      for (const [turnId, usage] of reading.value.subagentUsage) {
+        if (!visibleTurns.has(turnId)) continue;
+        const agents = subagentsByTurn.get(turnId) ?? [];
+        agents.push(usage);
+        subagentsByTurn.set(turnId, agents);
+      }
+    }
+  } catch {
+    incomplete = true;
+  }
+  return {
+    modelUsage: {
+      models: [...totals.values()].sort((a, b) => b.tokens - a.tokens),
+      incomplete
+    },
+    subagentsByTurn
+  };
+}
 async function contextSnapshot(view, threadId, since, turnLimit) {
   const errors = [];
   const [settings, found] = await Promise.all([
@@ -39573,11 +39822,12 @@ async function contextSnapshot(view, threadId, since, turnLimit) {
   ]);
   if (settings.error) errors.push(settings.error);
   const row = found?.row ?? null;
-  const rolloutBytes = row?.rollout_path ? (await stat5(row.rollout_path).catch(() => null))?.size ?? null : null;
+  const historyPath = row?.rollout_path ? await readableRolloutPath(row.rollout_path) : null;
+  const rolloutBytes = historyPath && !historyPath.endsWith(".zst") ? (await stat5(historyPath).catch(() => null))?.size ?? null : null;
   let rollout = null;
-  if (row?.rollout_path) {
+  if (row && historyPath) {
     try {
-      rollout = await readRollout(row.id, row.rollout_path, { turnLimit, includePrompts: view === "panel" && row.id === threadId });
+      rollout = await readRollout(row.id, historyPath, { turnLimit, includePrompts: view === "panel" && row.id === threadId });
       if (rollout.historyMissing) errors.push("The start of this thread's history is missing, so first-request figures are unavailable.");
     } catch (error62) {
       errors.push(`Could not read the thread's rollout: ${message(error62)}`);
@@ -39585,25 +39835,36 @@ async function contextSnapshot(view, threadId, since, turnLimit) {
   }
   const start = rollout?.start ? startOf(rollout.start) : null;
   const now = rollout?.latest ? nowOf(rollout.latest, start?.toolsTokens ?? 0) : null;
-  const agents = await agentsReport(row?.cwd ?? null, rollout ? rollout.agents : null, settings);
-  const limits = await modelLimits(row?.model ?? null);
+  const [agents, limits, usage] = await Promise.all([
+    agentsReport(row?.cwd ?? null, rollout ? rollout.agents : null, settings),
+    modelLimits(row?.model ?? null),
+    row && view === "panel" ? sessionUsage(row.id, rollout) : void 0
+  ]);
   const window2 = settings.contextWindow ?? limits?.contextWindow ?? null;
   const compaction = compactionOf(rollout, settings.autoCompactLimit ?? limits?.autoCompact ?? null, window2);
   const skills = skillsReport(rollout?.skillsCatalog ?? null, settings, window2);
   const contextWindow = rollout?.contextWindow ?? null;
+  const recordedUsed = rollout?.contextUsed ?? null;
+  const contextUsed = recordedUsed !== null && contextWindow !== null && contextWindow > 0 ? Math.min(recordedUsed, contextWindow) : recordedUsed;
   return {
     view,
     thread: row ? { id: row.id, title: row.title, cwd: row.cwd, model: row.model, isCurrent: found.isCurrent, rolloutBytes } : null,
     contextWindow,
+    contextUsed,
     exactTokens: exactTokens(),
     start,
     now,
     agents: agents.agents,
     skills,
-    recentTurns: rollout?.recentTurns ?? [],
+    recentTurns: rollout?.recentTurns.map((turn, index) => {
+      const id = rollout.recentTurnIds[index];
+      const subagents = id ? usage?.subagentsByTurn.get(id) : void 0;
+      return subagents ? { ...turn, subagents } : turn;
+    }) ?? [],
     turnCount: rollout?.turnCount ?? 0,
+    ...usage ? { modelUsage: usage.modelUsage } : {},
     compaction,
-    problems: findProblems({ now, contextWindow, agents: agents.agents, skills }),
+    problems: findProblems({ now, contextWindow, contextUsed, agents: agents.agents, skills }),
     notes: agents.notes,
     errors,
     generatedAt: Date.now()
@@ -39612,28 +39873,28 @@ async function contextSnapshot(view, threadId, since, turnLimit) {
 
 // src/server/wait.ts
 import { watch } from "node:fs";
-import { open as open4, stat as stat6 } from "node:fs/promises";
+import { open as open3, stat as stat6 } from "node:fs/promises";
 var MAX_WAIT_MS = 4e4;
 var SETTLE_MS = 400;
 var TAIL_BYTES = 64 * 1024;
 var NEW_THREAD_CHECK_MS = 2e3;
-var MARKER = Buffer.from('"type":"token_count"');
+var TURN_MARKERS = ["task_started", "token_count", "task_complete", "turn_aborted"].map((type) => Buffer.from(`"type":"${type}"`));
 async function rolloutPath(threadId) {
   const [row] = await query("select rollout_path from threads where id = ?", threadId);
-  return row?.rollout_path ?? null;
+  return row?.rollout_path ? readableRolloutPath(row.rollout_path) : null;
 }
-async function recordedRequest(path, from, to) {
-  const start = Math.max(from, to - TAIL_BYTES);
-  const handle = await open4(path, "r");
+async function recordedTurnUpdate(path, from, to) {
+  if (to - from > TAIL_BYTES) return true;
+  const handle = await open3(path, "r");
   try {
-    const buffer = Buffer.alloc(to - start);
-    await handle.read(buffer, 0, buffer.length, start);
-    return buffer.includes(MARKER);
+    const buffer = Buffer.alloc(to - from);
+    await handle.read(buffer, 0, buffer.length, from);
+    return TURN_MARKERS.some((marker) => buffer.includes(marker));
   } finally {
     await handle.close();
   }
 }
-function waitForRequest(path, size) {
+function waitForTurnUpdate(path, size) {
   return new Promise((resolve) => {
     let watcher = null;
     let settle2 = null;
@@ -39652,7 +39913,7 @@ function waitForRequest(path, size) {
       try {
         const now = (await stat6(path)).size;
         if (now < known) return done(true);
-        if (now > known && await recordedRequest(path, known, now)) {
+        if (now > known && await recordedTurnUpdate(path, known, now)) {
           settle2 ??= setTimeout(() => done(true), SETTLE_MS);
         }
         known = Math.max(known, now);
@@ -39665,6 +39926,7 @@ function waitForRequest(path, size) {
     try {
       watcher = watch(path, check2);
       watcher.on("error", () => done(true));
+      void check2();
     } catch {
       done(true);
     }
@@ -39685,11 +39947,11 @@ async function waitForThread(since) {
 async function waitForChange(threadId, since, size) {
   if (!threadId) return since ? waitForThread(since) : { changed: false };
   const path = await rolloutPath(threadId);
-  if (!path) return { changed: false };
+  if (!path || path.endsWith(".zst")) return { changed: false };
   const now = (await stat6(path).catch(() => null))?.size ?? 0;
   if (size !== void 0 && now < size) return { changed: true };
-  if (size !== void 0 && now > size && await recordedRequest(path, size, now)) return { changed: true };
-  return waitForRequest(path, now);
+  if (size !== void 0 && now > size && await recordedTurnUpdate(path, size, now)) return { changed: true };
+  return waitForTurnUpdate(path, now);
 }
 
 // src/server/choices.ts
@@ -39791,7 +40053,7 @@ var AppServer = class {
 };
 
 // src/server/choices.ts
-var codex = new AppServer({ name: "codex-context-plugin", title: "Context", version: "0.7.0" });
+var codex = new AppServer({ name: "codex-context-plugin", title: "Context", version: "0.7.1" });
 var message2 = (error62) => error62 instanceof Error ? error62.message : String(error62);
 function sourceOf(path, cwd) {
   const unix = path.replace(/\\/g, "/");
@@ -39910,7 +40172,7 @@ function shutdownChoices() {
 }
 
 // src/server/index.ts
-var UI = `ui://context/app-${"0.7.0"}`;
+var UI = `ui://context/app-${"0.7.1"}`;
 var LARGEST_SKILLS = 10;
 var lastHtml = await readFile5(new URL("./app.html", import.meta.url), "utf8");
 async function appHtml() {
@@ -39996,13 +40258,14 @@ function prewarm(s) {
   return s;
 }
 var snapshot = (view, threadId, since, turnLimit) => contextSnapshot(view, threadId, since, turnLimit).then(prewarm).then(result);
+var displayName = "ShowMeTheTokens";
 var server = new McpServer({
   name: "context-dev",
-  title: "Context Dev",
-  version: "0.7.0",
+  title: displayName,
+  version: "0.7.1",
   icons: [icon]
 });
-N3(server, "Context Dev", UI, {}, async () => ({
+N3(server, displayName, UI, {}, async () => ({
   contents: [
     {
       uri: UI,
@@ -40018,7 +40281,7 @@ N3(server, "Context Dev", UI, {}, async () => ({
 server.registerTool(
   "context.panel",
   {
-    title: "Context Dev",
+    title: displayName,
     description: "Show what fills this conversation's context beside it.",
     inputSchema: external_exports.object({}),
     annotations: readonly2,
@@ -40084,7 +40347,7 @@ server.registerTool(
   "context.wait",
   {
     title: "Wait for thread changes",
-    description: "Resolves when the thread records a new model request, or after about 40 seconds.",
+    description: "Resolves when the thread records a turn or token update, or after about 40 seconds.",
     inputSchema: external_exports.object({
       threadId: external_exports.string().optional(),
       since: external_exports.number().optional(),

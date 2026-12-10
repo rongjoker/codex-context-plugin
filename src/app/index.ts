@@ -1,8 +1,8 @@
 import { App, applyDocumentTheme, applyHostFonts, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { durationText, messagesLeftText } from "../format.js";
-import type { AgentsFile, Block, ContextItem, ContextSnapshot, ContextTurn, Problem, SkillChoice, SkillChoices, View } from "../types.js";
+import type { AgentsFile, Block, ContextItem, ContextSnapshot, ContextTurn, Problem, SkillChoice, SkillChoices, TokenBreakdown, TurnModel, TurnUsage, View } from "../types.js";
 
-// The tab refreshes when the thread records a new model request (the server watches the
+// The tab refreshes when the thread records a turn update (the server watches the
 // rollout file and answers a long-poll) and when it becomes visible again; no timer polling.
 const RETRY_MS = 10_000;
 // Codex usually hands the tab its first result; when it doesn't, the tab asks for it.
@@ -12,7 +12,7 @@ const openedAt = Date.now();
 let checkedAt = Date.now();
 const TICK_MS = 30_000;
 
-const app = new App({ name: "context", version: "0.2.0" });
+const app = new App({ name: "context", title: "ShowMeTheTokens", version: "0.2.0" });
 const root = document.getElementById("context-app")!;
 let state: ContextSnapshot | null = null;
 let loading = false;
@@ -89,7 +89,7 @@ function slices(s: ContextSnapshot): Slice[] {
 function usageRing(used: number | null, size: number): string {
   const arcs = used === null ? "" : `
     <circle class="ring" r="50" cx="60" cy="60"></circle>
-    <circle class="arc" r="50" cx="60" cy="60" pathLength="100" stroke-dasharray="${Math.min(used, 100)} 100" transform="rotate(-90 60 60)"></circle>`;
+    <circle class="arc" r="50" cx="60" cy="60" pathLength="100" stroke-dasharray="${used} 100" transform="rotate(-90 60 60)"></circle>`;
   return `<svg class="donut" width="${size}" height="${size}" viewBox="0 0 120 120" aria-hidden="true">${arcs}</svg>`;
 }
 
@@ -98,21 +98,29 @@ const COMPACTION = "compaction";
 
 function overview(s: ContextSnapshot, size: number): string {
   const n = s.now;
-  if (!n) return `<section class="block"><div class="notice">No model requests recorded for this thread yet.</div></section>`;
+  const contextUsed = s.contextUsed === undefined ? n?.inputTokens ?? null : s.contextUsed;
+  if (!n && contextUsed === null) return `<section class="block"><div class="notice">No model requests recorded for this thread yet.</div></section>`;
   const window = s.contextWindow ?? 0;
+  const used = contextUsed !== null && window > 0 ? pct(contextUsed, window) : null;
+  const usedLabel = contextUsed === null ? "—" : compact(contextUsed);
+  // /status rounds the remaining percentage. Keep the labels complementary.
+  const usageLabel = used !== null
+    ? `<span>${100 - Math.round(100 - used)}% of ${compact(window)}</span><span>used</span>`
+    : `<span>${contextUsed === null ? "usage unavailable" : "in context"}</span>`;
+  const input = n?.inputTokens ?? 0;
   const parts = slices(s);
-  const used = window > 0 ? (n.inputTokens / window) * 100 : null;
   const legend = parts
     .map(
       (p) => `
       <li title="${esc(p.hint ?? "")}">
         <i class="c-${p.key}"></i><span class="name">${esc(p.label)}</span>
-        <span class="num">${p.estimated ? `~${compact(p.tokens)}` : tk(p.tokens)}</span><span class="share">${Math.round(pct(p.tokens, n.inputTokens))}%</span>
+        <span class="num">${p.estimated ? `~${compact(p.tokens)}` : tk(p.tokens)}</span><span class="share">${Math.round(pct(p.tokens, input))}%</span>
       </li>`,
     )
     .join("");
-  const free = s.contextWindow ? `<li class="free"><i></i><span class="name">Free</span><span class="num">${compact(window - n.inputTokens)}</span><span class="share"></span></li>` : "";
-  const compactions = n.compactions > 0 ? `<div class="sub small">Compacted ${n.compactions} time${n.compactions === 1 ? "" : "s"}</div>` : "";
+  const free = used !== null && contextUsed !== null ? `<li class="free"><i></i><span class="name">Free</span><span class="num">${compact(window - contextUsed)}</span><span class="share"></span></li>` : "";
+  const compactionCount = n?.compactions ?? 0;
+  const compactions = compactionCount > 0 ? `<div class="sub small">Compacted ${compactionCount} time${compactionCount === 1 ? "" : "s"}</div>` : "";
   const left = messagesLeftText(s.compaction?.messagesLeft ?? null);
   const open = whyOpen === COMPACTION;
   const soon = left
@@ -122,11 +130,11 @@ function overview(s: ContextSnapshot, size: number): string {
     <section class="block overview">
       <div class="chart">
         ${usageRing(used, size)}
-        <div class="center"><b>${compact(n.inputTokens)}</b>${used === null ? "<span>in context</span>" : `<span>${Math.round(used)}% of ${compact(window)}</span><span>used</span>`}</div>
+        <div class="center"><b>${usedLabel}</b>${usageLabel}</div>
       </div>
       <div class="side">
         <ul class="legend">${legend}${free}</ul>
-        <div class="sub small">Total recorded by Codex. ~ marks estimates.</div>
+        <div class="sub small">${n ? "Categories reflect the last model request. ~ marks estimates." : "No model request breakdown recorded."}</div>
         ${soon}
         ${compactions}
         <button class="link compact-copy" type="button" data-action="copy-compact">Copy <code>/compact</code></button>
@@ -148,7 +156,7 @@ function row(id: string, kind: Problem["severity"] | "plain", title: string, val
   const why = whyOpen === id;
   const heading = `<span class="item-title">${esc(title)}</span>`;
   const label = subtitle
-    ? `<span class="item-title-group" title="${esc(title)}">${heading}<span class="item-subtitle cost">${esc(subtitle)}</span></span>`
+    ? `<span class="item-title-group" title="${esc(title)}">${heading}<span class="item-subtitle cost" title="${esc(subtitle)}">${esc(subtitle)}</span></span>`
     : heading;
   return `
     <li class="item ${kind} ${open ? "open" : ""}">
@@ -164,7 +172,7 @@ function row(id: string, kind: Problem["severity"] | "plain", title: string, val
 // What the ⓘ of a context row says.
 function rowInfo(id: string, s: ContextSnapshot): string | null {
   if (id.startsWith("turn-")) {
-    return "Time starts when Codex begins processing the turn and includes tools and waits during the turn. Input change compares the last recorded request of this turn with the previous measured turn in the same context window.";
+    return "Elapsed time includes tools and waits. Input change compares the last recorded request of this turn with the previous measured turn in the same context window.";
   }
   switch (id) {
     case "base":
@@ -366,14 +374,96 @@ const TURN_STATUS: Record<ContextTurn["status"], string> = {
 
 const turnTime = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "short" });
 
+function modelLabel(model: string | null): string {
+  if (!model) return "Unknown model";
+  const match = /^gpt-(\d+(?:\.\d+)*)(?:-([a-z]+))?$/.exec(model);
+  if (!match) return model;
+  const [, version, name] = match;
+  return `GPT-${version}${name ? ` ${name[0].toUpperCase()}${name.slice(1)}` : ""}`;
+}
+
+function modelSettingsLabel({ model, effort }: TurnModel): string {
+  const label = effort === "xhigh" ? "Extra High" : effort ? `${effort[0].toUpperCase()}${effort.slice(1)}` : "Effort not recorded";
+  return `${modelLabel(model)} · ${label}`;
+}
+
+function turnModels(t: ContextTurn): string {
+  if (t.models?.length) return t.models.map(modelSettingsLabel).join(" / ");
+  return t.inputTokens === null && (t.compacted || t.status === "in-progress") ? "" : "Model and effort not recorded";
+}
+
+function usageMetric(label: string, value: number | null): string {
+  return `<dt>${label}</dt><dd class="num"${value === null ? ' title="Not recorded"' : ""}>${value === null ? "—" : int(value)}</dd>`;
+}
+
+function tokenBreakdown(b: TokenBreakdown): string {
+  const uncached = b.cachedInput === null ? null : b.input - b.cachedInput;
+  const otherOutput = b.reasoningOutput === null ? null : b.output - b.reasoningOutput;
+  return `<div class="token-breakdown sub small">
+    <dl>${usageMetric("Input", b.input)}${usageMetric("Cached", b.cachedInput)}${usageMetric("Uncached", uncached)}${b.cacheWriteInput ? usageMetric("Cache writes", b.cacheWriteInput) : ""}</dl>
+    <dl>${usageMetric("Output", b.output)}${usageMetric("Reasoning", b.reasoningOutput)}${usageMetric("Other", otherOutput)}</dl>
+  </div>`;
+}
+
+function turnUsageModels(usage: TurnUsage): string {
+  return `<ul class="list">${usage.models.map((entry) => `<li class="turn-model-usage">
+    <div class="kv small">
+      <span class="model-name">${esc(modelSettingsLabel(entry))}</span>
+      ${entry.tokens === null ? `<span class="sub">${usage.incomplete ? "Usage unavailable" : "No usage recorded"}</span>` : `<span class="num">${int(entry.tokens)} tokens</span>`}
+    </div>
+    ${entry.breakdown ? tokenBreakdown(entry.breakdown) : entry.tokens !== null ? '<div class="sub small">Input and output breakdown unavailable</div>' : ""}
+  </li>`).join("")}</ul>${usage.incomplete && usage.models.some((model) => model.tokens !== null) ? '<div class="sub small">Available records only</div>' : ""}`;
+}
+
+function turnSubagents(turn: ContextTurn): string {
+  if (!turn.subagents?.length) return "";
+  return `<div class="sub small">Sub-agents</div><ul class="list">${turn.subagents.map((agent) => `
+    <li class="subagent-details">
+      ${agent.name ? `<div class="label small model-name">${esc(agent.name)}</div>` : ""}
+      ${turnUsageModels(agent)}
+    </li>`).join("")}</ul>`;
+}
+
+function modelUsageCount(tokens: number): string {
+  if (tokens >= 1e6) return `${trimZero((tokens / 1e6).toFixed(1))}M`;
+  const thousands = tokens / 1e3;
+  return `${thousands < 1 || thousands >= 999.95 ? thousands : Number(thousands.toFixed(1))}K`;
+}
+
+function modelUsageRatio(nonCached: number | null, total: number): string {
+  const value = nonCached === null ? "—" : modelUsageCount(nonCached);
+  const exact = nonCached === null ? `Uncached input unavailable / ${int(total)} total tokens` : `${int(nonCached)} / ${int(total)} tokens`;
+  return `<span class="num" title="${exact}">${value} / ${modelUsageCount(total)}</span>`;
+}
+
+function modelUsageSection(s: ContextSnapshot): string {
+  const usage = s.modelUsage;
+  if (!usage) return "";
+  const total = usage.models.reduce((sum, model) => sum + model.tokens, 0);
+  const nonCached = usage.models.reduce<number | null>((sum, model) =>
+    sum === null || model.nonCachedTokens == null ? null : sum + model.nonCachedTokens, 0);
+  const rows = usage.models.map(({ model, tokens, nonCachedTokens }) =>
+    `<li class="model-usage-row"><span class="model-name">${esc(modelLabel(model))}</span>${modelUsageRatio(nonCachedTokens ?? null, tokens)}</li>`,
+  ).join("");
+  const description = total
+    ? `Uncached input + output / total tokens${usage.incomplete ? " · available records only" : ""}`
+    : usage.incomplete ? "Model usage records are incomplete or unavailable." : "No model usage recorded yet.";
+  return `<section class="block">
+    <div class="row"><div class="label">Model usage</div>${total ? modelUsageRatio(nonCached, total) : ""}</div>
+    <div class="sub small">${description}</div>
+    ${rows ? `<ul class="list model-usage">${rows}</ul>` : ""}
+  </section>`;
+}
+
 function turnCost(t: ContextTurn): string {
   const elapsed = t.status === "in-progress" && t.startedAt != null
     ? `${durationText(Math.max(0, Date.now() - t.startedAt))} elapsed`
-    : null;
-  const duration = t.durationMs != null ? durationText(t.durationMs) : elapsed ?? "Duration unavailable";
-  if (t.inputDelta === null) return duration;
-  const sign = t.inputDelta > 0 ? "+" : t.inputDelta < 0 ? "−" : "";
-  return `${duration} · ${sign}${compact(Math.abs(t.inputDelta))} input tokens`;
+    : "";
+  const duration = t.durationMs != null ? durationText(t.durationMs) : elapsed || "Duration unavailable";
+  const delta = t.inputDelta;
+  if (delta === null) return t.inputTokens === null ? duration : `${duration} · ${compact(t.inputTokens)} input tokens`;
+  const sign = delta > 0 ? "+" : delta < 0 ? "−" : "";
+  return `${duration} · ${sign}${compact(Math.abs(delta))} input tokens`;
 }
 
 function turnRow(t: ContextTurn): string {
@@ -381,13 +471,15 @@ function turnRow(t: ContextTurn): string {
   const title = t.prompt?.kind === "text" ? t.prompt.title
     : t.prompt?.kind === "image" ? "Image prompt"
       : t.compacted ? "Context compaction" : turn;
+  const models = turnModels(t);
   return row(`turn-${t.number}`, "plain", title, null, () => `
     <div class="row">
       <span class="sub small">${turn} · ${TURN_STATUS[t.status]}${t.compacted ? " · New context window" : ""}</span>
-      <span class="num small">${t.inputTokens === null ? "No input count" : `${compact(t.inputTokens)} input`}</span>
+      <span class="num small">${t.inputTokens === null ? "No input count" : `${compact(t.inputTokens)} input · last request`}</span>
     </div>
     ${t.startedAt != null ? `<div class="sub small">Started ${esc(turnTime.format(t.startedAt))}</div>` : ""}
-    ${t.durationMs == null && (t.status !== "in-progress" || t.startedAt == null) ? '<div class="sub small">Duration unavailable.</div>' : ""}
+    ${t.usage?.models.length ? `<div class="sub small">Main agent</div>${turnUsageModels(t.usage)}` : models ? `<div class="sub small model-name">${esc(models)}</div>` : ""}
+    ${turnSubagents(t)}
     ${t.largest.length ? `<div class="sub small">Largest recorded text items</div><ul class="list">
       ${t.largest.map((i) => `<li class="kv">
         <span class="title" title="${esc(i.label)}">${esc(i.label)}${i.kind === "user" || i.kind === "assistant" ? "" : ` <span class="sub small">· ${ITEM_KIND[i.kind]}</span>`}</span>
@@ -401,10 +493,10 @@ function turnRow(t: ContextTurn): string {
 function activitySection(s: ContextSnapshot): string {
   const turns = s.recentTurns;
   if (!turns?.length) return "";
-  const hasEarlier = (s.turnCount ?? turns.length) > turns.length;
+  const count = s.turnCount ?? turns.length;
+  const hasEarlier = count > turns.length;
   return `<section class="block">
-    <div class="label">Turn history</div>
-    <div class="sub small">Time from when Codex begins processing. Expand a turn for token details.</div>
+    <div class="label">Turn history(${int(count)})</div>
     <ol class="items">${turns.map(turnRow).join("")}</ol>
     ${hasEarlier ? `<button class="btn small" type="button" data-action="earlier-turns"${loadingEarlier ? " disabled" : ""}>${loadingEarlier ? "Loading…" : "Show earlier turns"}</button>` : ""}
     ${earlierError ? '<div class="err small" role="status">Could not load earlier turns. Try again.</div>' : ""}
@@ -512,7 +604,7 @@ function header(s: ContextSnapshot | null): string {
   return `
     <header class="head">
       <div class="head-row">
-        <h1>Thread Context</h1>
+        <h1>ShowMeTheTokens</h1>
         ${issuesPill(s)}
         ${s ? `<span class="updated" title="Last checked">${updatedText(checkedAt)}</span>` : ""}
         <button class="icon-btn ${loading ? "spin" : ""}" type="button" data-action="refresh" title="Refresh" aria-label="Refresh">
@@ -546,6 +638,7 @@ function draw(): void {
     root.innerHTML = `
       ${header(s)}
       ${overview(s, 132)}
+      ${modelUsageSection(s)}
       ${activitySection(s)}
       ${problemsSection(s)}
       ${contextSection(s)}
@@ -816,8 +909,12 @@ setInterval(() => {
   const turn = state?.recentTurns?.[0];
   if (state?.view !== "panel" || document.visibilityState !== "visible"
     || turn?.status !== "in-progress" || turn.startedAt == null) return;
-  const cost = root.querySelector<HTMLElement>(`[data-id="turn-${turn.number}"][data-action="row"] .item-subtitle`);
-  if (cost) cost.textContent = turnCost(turn);
+  const subtitle = root.querySelector<HTMLElement>(`[data-id="turn-${turn.number}"][data-action="row"] .item-subtitle`);
+  if (subtitle) {
+    const cost = turnCost(turn);
+    subtitle.title = cost;
+    subtitle.textContent = cost;
+  }
 }, 1000);
 document.addEventListener("visibilitychange", wake);
 window.addEventListener("focus", wake);

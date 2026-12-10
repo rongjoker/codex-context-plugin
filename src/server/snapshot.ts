@@ -2,11 +2,12 @@
 // disk, the skills catalog and the problems that follow from them.
 import { stat } from "node:fs/promises";
 import { query } from "./codexdb.js";
-import type { Block, ContextSnapshot, View } from "../types.js";
+import type { Block, ContextSnapshot, ModelUsage, SubagentUsage, View } from "../types.js";
 import { agentsReport } from "./agents.js";
 import { modelLimits, readSettings } from "./config.js";
-import { readRollout, type BlockKey, type Rollout, type Tally } from "./rollout.js";
+import { readRollout, readableRolloutPath, type BlockKey, type Rollout, type Tally } from "./rollout.js";
 import { findProblems } from "./problems.js";
+import { addModelTotal } from "./activity.js";
 import { skillsReport } from "./skills.js";
 import { exactTokens, loadTokenizer } from "./tokens.js";
 
@@ -108,6 +109,57 @@ function compactionOf(rollout: Rollout | null, configured: number | null, window
   return { limit, current, perMessage, samples: rollout?.growth?.samples ?? 0, messagesLeft };
 }
 
+async function sessionUsage(threadId: string, main: Rollout | null): Promise<{
+  modelUsage: ModelUsage;
+  subagentsByTurn: Map<string, SubagentUsage[]>;
+}> {
+  const totals = new Map<string | null, ModelUsage["models"][number]>();
+  const subagentsByTurn = new Map<string, SubagentUsage[]>();
+  const visibleTurns = new Set(main?.recentTurnIds);
+  let incomplete = !main;
+  const add = (usage: ModelUsage) => {
+    incomplete ||= usage.incomplete;
+    for (const model of usage.models) addModelTotal(totals, model);
+  };
+  if (main) add(main.modelUsage);
+  try {
+    const children = await query<Pick<Row, "id" | "rollout_path">>(`
+      with recursive descendants(id) as (
+        select child_thread_id from thread_spawn_edges where parent_thread_id = ?
+        union
+        select edge.child_thread_id from thread_spawn_edges edge join descendants d on edge.parent_thread_id = d.id
+      )
+      select d.id, t.rollout_path from descendants d left join threads t on t.id = d.id where d.id != ?
+    `, threadId, threadId);
+    const readings = await Promise.allSettled(children.map(async ({ id, rollout_path }) => {
+      if (!rollout_path) throw new Error("Subagent history is unavailable");
+      return readRollout(id, rollout_path, { turnLimit: 1 });
+    }));
+    for (const reading of readings) {
+      if (reading.status === "rejected") {
+        incomplete = true;
+        continue;
+      }
+      add(reading.value.modelUsage);
+      for (const [turnId, usage] of reading.value.subagentUsage) {
+        if (!visibleTurns.has(turnId)) continue;
+        const agents = subagentsByTurn.get(turnId) ?? [];
+        agents.push(usage);
+        subagentsByTurn.set(turnId, agents);
+      }
+    }
+  } catch {
+    incomplete = true;
+  }
+  return {
+    modelUsage: {
+      models: [...totals.values()].sort((a, b) => b.tokens - a.tokens),
+      incomplete,
+    },
+    subagentsByTurn,
+  };
+}
+
 export async function contextSnapshot(view: View, threadId: string | undefined, since?: number, turnLimit?: number): Promise<ContextSnapshot> {
   const errors: string[] = [];
   const [settings, found] = await Promise.all([
@@ -122,12 +174,13 @@ export async function contextSnapshot(view: View, threadId: string | undefined, 
   const row = found?.row ?? null;
 
   // Taken before the read, so a later wait never misses lines appended during it.
-  const rolloutBytes = row?.rollout_path ? ((await stat(row.rollout_path).catch(() => null))?.size ?? null) : null;
+  const historyPath = row?.rollout_path ? await readableRolloutPath(row.rollout_path) : null;
+  const rolloutBytes = historyPath && !historyPath.endsWith(".zst") ? ((await stat(historyPath).catch(() => null))?.size ?? null) : null;
   let rollout: Rollout | null = null;
-  if (row?.rollout_path) {
+  if (row && historyPath) {
     try {
       // Only an app-only panel with an explicit thread can receive prompt titles.
-      rollout = await readRollout(row.id, row.rollout_path, { turnLimit, includePrompts: view === "panel" && row.id === threadId });
+      rollout = await readRollout(row.id, historyPath, { turnLimit, includePrompts: view === "panel" && row.id === threadId });
       if (rollout.historyMissing) errors.push("The start of this thread's history is missing, so first-request figures are unavailable.");
     } catch (error) {
       errors.push(`Could not read the thread's rollout: ${message(error)}`);
@@ -136,12 +189,19 @@ export async function contextSnapshot(view: View, threadId: string | undefined, 
 
   const start = rollout?.start ? startOf(rollout.start) : null;
   const now = rollout?.latest ? nowOf(rollout.latest, start?.toolsTokens ?? 0) : null;
-  const agents = await agentsReport(row?.cwd ?? null, rollout ? rollout.agents : null, settings);
-  const limits = await modelLimits(row?.model ?? null);
+  const [agents, limits, usage] = await Promise.all([
+    agentsReport(row?.cwd ?? null, rollout ? rollout.agents : null, settings),
+    modelLimits(row?.model ?? null),
+    row && view === "panel" ? sessionUsage(row.id, rollout) : undefined,
+  ]);
   const window = settings.contextWindow ?? limits?.contextWindow ?? null;
   const compaction = compactionOf(rollout, settings.autoCompactLimit ?? limits?.autoCompact ?? null, window);
   const skills = skillsReport(rollout?.skillsCatalog ?? null, settings, window);
   const contextWindow = rollout?.contextWindow ?? null;
+  const recordedUsed = rollout?.contextUsed ?? null;
+  const contextUsed = recordedUsed !== null && contextWindow !== null && contextWindow > 0
+    ? Math.min(recordedUsed, contextWindow)
+    : recordedUsed;
 
   return {
     view,
@@ -149,15 +209,21 @@ export async function contextSnapshot(view: View, threadId: string | undefined, 
       ? { id: row.id, title: row.title, cwd: row.cwd, model: row.model, isCurrent: found!.isCurrent, rolloutBytes }
       : null,
     contextWindow,
+    contextUsed,
     exactTokens: exactTokens(),
     start,
     now,
     agents: agents.agents,
     skills,
-    recentTurns: rollout?.recentTurns ?? [],
+    recentTurns: rollout?.recentTurns.map((turn, index) => {
+      const id = rollout.recentTurnIds[index];
+      const subagents = id ? usage?.subagentsByTurn.get(id) : undefined;
+      return subagents ? { ...turn, subagents } : turn;
+    }) ?? [],
     turnCount: rollout?.turnCount ?? 0,
+    ...(usage ? { modelUsage: usage.modelUsage } : {}),
     compaction,
-    problems: findProblems({ now, contextWindow, agents: agents.agents, skills }),
+    problems: findProblems({ now, contextWindow, contextUsed, agents: agents.agents, skills }),
     notes: agents.notes,
     errors,
     generatedAt: Date.now(),

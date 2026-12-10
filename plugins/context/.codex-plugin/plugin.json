@@ -1,6 +1,6 @@
 {
   "name": "context-dev",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "See what fills a Codex thread's context: the skills catalog, AGENTS.md files, tools and the conversation.",
   "author": {
     "name": "Dmitry Nehaychik",
@@ -10,7 +10,7 @@
   "license": "MIT",
   "mcpServers": "./.mcp.json",
   "interface": {
-    "displayName": "Context Dev",
+    "displayName": "ShowMeTheTokens",
     "shortDescription": "What fills your thread's context, and what to fix",
     "longDescription": "Breaks down a thread's context: the conversation, tools, the skills catalog, AGENTS.md files and Codex's own instructions. Flags what wastes it, such as a full or resent skills catalog, duplicate skills and AGENTS.md cut off by the size limit, estimates how many messages are left before Codex compacts the thread, and lists every skill with its cost and last use so you can turn unused ones off.",
     "developerName": "rongjoker",
@@ -24,7 +24,7 @@
     "composerIcon": "./assets/icon.svg",
     "logo": "./assets/icon.svg",
     "defaultPrompt": [
-      "@Context Dev what is using my context?"
+      "@ShowMeTheTokens what is using my context?"
     ]
   }
 }

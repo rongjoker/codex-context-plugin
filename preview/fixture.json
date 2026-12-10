@@ -17,6 +17,14 @@
    },
    "contextWindow": 258400,
    "exactTokens": true,
+   "modelUsage": {
+    "models": [
+     { "model": "gpt-6.2-astra", "tokens": 2310000, "nonCachedTokens": 158400 },
+     { "model": "gpt-6.2-sol", "tokens": 1240000, "nonCachedTokens": 109200 },
+     { "model": "gpt-6.1-terra", "tokens": 211000, "nonCachedTokens": 32400 }
+    ],
+    "incomplete": false
+   },
    "turnCount": 7,
    "recentTurns": [
     {
@@ -37,6 +45,21 @@
      "durationMs": 192400,
      "inputTokens": 67321,
      "inputDelta": 12432,
+     "usage": {
+      "models": [{
+       "model": "gpt-6.2-sol", "effort": "high", "tokens": 438230,
+       "breakdown": { "input": 432110, "output": 6120, "cachedInput": 415000, "cacheWriteInput": 0, "reasoningOutput": 2840 }
+      }],
+      "incomplete": false
+     },
+     "subagents": [{
+      "name": "Reviewer",
+      "models": [{
+       "model": "gpt-6.1-terra", "effort": "high", "tokens": 211000,
+       "breakdown": { "input": 207800, "output": 3200, "cachedInput": 178600, "cacheWriteInput": 0, "reasoningOutput": 1120 }
+      }],
+      "incomplete": false
+     }],
      "compacted": false,
      "largest": [
       { "kind": "mcp", "label": "example_logs / search", "tokens": 8405 },

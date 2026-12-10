@@ -1,4 +1,4 @@
-import type { ContextItem, ContextTurn } from "../types.js";
+import type { ContextItem, ContextTurn, ModelTokenUsage, ModelUsage, TokenBreakdown, TurnModel } from "../types.js";
 import { countTokens } from "./tokens.js";
 
 export type LoggedItem = {
@@ -13,16 +13,51 @@ export type LoggedItem = {
 
 type TurnEvent = {
   turn_id?: string;
+  root_turn_id?: string;
+  turn_attribution?: { root_turn_id?: string | null; parent_turn_id?: string | null };
   started_at?: number;
   completed_at?: number;
   duration_ms?: number;
 };
+
+type RecordedTurn = ContextTurn & { id?: string; rootId?: string; settings?: TurnModel };
 
 const DEFAULT_TURN_LIMIT = 5;
 const LARGEST_ITEMS = 5;
 const PENDING_CALLS = 128;
 const PROMPT_TITLE_LENGTH = 96;
 const sentences = new Intl.Segmenter(undefined, { granularity: "sentence" });
+
+function sumKnown(a: number | null, b: number | null): number | null {
+  return a === null || b === null ? null : a + b;
+}
+
+type ModelTotal = ModelUsage["models"][number];
+
+export function addModelTotal(totals: Map<string | null, ModelTotal>, entry: ModelTotal): void {
+  const previous = totals.get(entry.model);
+  totals.set(entry.model, previous ? {
+    model: entry.model,
+    tokens: previous.tokens + entry.tokens,
+    nonCachedTokens: sumKnown(previous.nonCachedTokens, entry.nonCachedTokens),
+  } : entry);
+}
+
+export function addRequestUsage(models: ModelTokenUsage[], settings: TurnModel, tokens: number, breakdown?: TokenBreakdown): void {
+  const existing = models.findIndex((entry) => entry.model === settings.model && entry.effort === settings.effort);
+  const previous = models[existing];
+  const before = previous?.breakdown;
+  const combined = previous ? before && breakdown && {
+    input: before.input + breakdown.input,
+    output: before.output + breakdown.output,
+    cachedInput: sumKnown(before.cachedInput, breakdown.cachedInput),
+    cacheWriteInput: sumKnown(before.cacheWriteInput, breakdown.cacheWriteInput),
+    reasoningOutput: sumKnown(before.reasoningOutput, breakdown.reasoningOutput),
+  } : breakdown;
+  const entry = { ...settings, tokens: (previous?.tokens ?? 0) + tokens, ...(combined ? { breakdown: combined } : {}) };
+  if (existing < 0) models.push(entry);
+  else models[existing] = entry;
+}
 
 function promptPreview(item: LoggedItem, content: unknown): ContextTurn["prompt"] {
   for (const part of Array.isArray(content) ? content : []) {
@@ -75,23 +110,25 @@ function toolLabel(item: LoggedItem): Pick<ContextItem, "kind" | "label"> | null
 export class RecentActivity {
   private number = 0;
   private previousInput: number | null = null;
-  private active: ContextTurn | null = null;
-  private activeId: string | undefined;
-  private finished: ContextTurn[] = [];
+  private active: RecordedTurn | null = null;
+  private finished: RecordedTurn[] = [];
   private lastFinishedId: string | undefined;
   private calls = new Map<string, Pick<ContextItem, "kind" | "label">>();
 
   start(event?: TurnEvent, timestamp?: string): void {
     const id = event?.turn_id;
+    const rootId = event?.root_turn_id ?? event?.turn_attribution?.root_turn_id ?? event?.turn_attribution?.parent_turn_id ?? undefined;
     const startedAt = eventTime(event?.started_at, timestamp);
-    if (this.active && (this.activeId === undefined || this.activeId === id)) {
-      this.activeId ??= id;
+    if (this.active && (this.active.id === undefined || this.active.id === id)) {
+      this.active.id ??= id;
+      this.active.rootId ??= rootId;
       this.active.startedAt ??= startedAt;
       return;
     }
     this.finish("incomplete");
-    this.activeId = id;
     this.active = {
+      id,
+      rootId,
       number: ++this.number,
       status: "in-progress",
       startedAt,
@@ -102,6 +139,35 @@ export class RecentActivity {
       largest: [],
       skippedItems: 0,
     };
+  }
+
+  modelSettings(event: TurnEvent, settings: TurnModel): void {
+    if (!this.active || (event.turn_id && this.active.id !== event.turn_id)) this.start(event);
+    const turn = this.active!;
+    turn.rootId = event.root_turn_id ?? turn.rootId;
+    turn.settings = settings;
+    if (!settings.model && !settings.effort) return;
+    const models = turn.models ??= [];
+    if (!models.some(({ model, effort }) => model === settings.model && effort === settings.effort)) models.push(settings);
+  }
+
+  get requestSettings(): TurnModel | undefined {
+    return this.active?.settings;
+  }
+
+  get ancestorTurnId(): string | undefined {
+    return this.active?.rootId === this.active?.id ? undefined : this.active?.rootId;
+  }
+
+  addUsage(settings: TurnModel, tokens: number, breakdown?: TokenBreakdown): void {
+    if (!this.active) this.start();
+    const usage = this.active!.usage ??= { models: [], incomplete: false };
+    addRequestUsage(usage.models, settings, tokens, breakdown);
+    if (!settings.model || !breakdown) usage.incomplete = true;
+  }
+
+  markUsageIncomplete(): void {
+    if (this.active) (this.active.usage ??= { models: [], incomplete: false }).incomplete = true;
   }
 
   request(input: number): void {
@@ -162,10 +228,9 @@ export class RecentActivity {
     if (id !== undefined && id === this.lastFinishedId) return;
     if (!this.active && (validTime(event?.duration_ms) || validTime(event?.started_at))) this.start(event);
     const turn = this.active;
-    if (!turn || (id && this.activeId && id !== this.activeId)) return;
-    this.lastFinishedId = id ?? this.activeId;
+    if (!turn || (id && turn.id && id !== turn.id)) return;
+    this.lastFinishedId = id ?? turn.id;
     this.active = null;
-    this.activeId = undefined;
     turn.status = status;
     turn.startedAt ??= eventTime(event?.started_at);
     if (validTime(event?.duration_ms)) turn.durationMs = event.duration_ms;
@@ -174,21 +239,24 @@ export class RecentActivity {
       if (endedAt !== null && endedAt >= turn.startedAt) turn.durationMs = endedAt - turn.startedAt;
     }
     if (turn.inputTokens !== null) this.previousInput = turn.inputTokens;
-    if (turn.inputTokens === null && !turn.prompt && !turn.compacted && !turn.largest.length && !turn.skippedItems
+    if (turn.inputTokens === null && !turn.prompt && !turn.models && !turn.usage && !turn.compacted && !turn.largest.length && !turn.skippedItems
       && turn.startedAt == null && turn.durationMs == null) return;
     this.finished.push(turn);
   }
 
-  result(limit = DEFAULT_TURN_LIMIT, includePrompts = false): { turns: ContextTurn[]; count: number } {
+  result(limit = DEFAULT_TURN_LIMIT, includePrompts = false): { turns: ContextTurn[]; ids: (string | undefined)[]; count: number } {
     const reserved = this.active ? 1 : 0;
     const turns = this.finished.slice(Math.max(0, this.finished.length - (limit - reserved))).reverse();
     if (this.active) turns.unshift(this.active);
     return {
-      turns: turns.map(({ prompt, ...turn }) => ({
+      turns: turns.map(({ prompt, id, rootId, settings, ...turn }) => ({
         ...turn,
         largest: [...turn.largest],
+        ...(turn.models ? { models: [...turn.models] } : {}),
+        ...(turn.usage ? { usage: { ...turn.usage, models: [...turn.usage.models] } } : {}),
         ...(includePrompts && prompt ? { prompt } : {}),
       })),
+      ids: turns.map((turn) => turn.id),
       count: this.finished.length + reserved,
     };
   }

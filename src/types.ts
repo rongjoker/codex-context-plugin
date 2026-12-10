@@ -9,6 +9,30 @@ export type ContextItem = {
   tokens: number;
 };
 
+export type TurnModel = { model: string | null; effort: string | null };
+
+export type TokenBreakdown = {
+  input: number;
+  output: number;
+  cachedInput: number | null;
+  cacheWriteInput: number | null;
+  reasoningOutput: number | null;
+};
+
+export type ModelTokenUsage = TurnModel & { tokens: number | null; breakdown?: TokenBreakdown };
+
+export type TurnUsage = {
+  models: ModelTokenUsage[];
+  incomplete: boolean;
+};
+
+export type SubagentUsage = TurnUsage & { name: string | null };
+
+export type ModelUsage = {
+  models: { model: string | null; tokens: number; nonCachedTokens: number | null }[];
+  incomplete: boolean;
+};
+
 export type ContextTurn = {
   number: number;
   status: "in-progress" | "finished" | "interrupted" | "incomplete";
@@ -17,6 +41,9 @@ export type ContextTurn = {
   durationMs?: number | null;
   inputTokens: number | null;
   inputDelta: number | null;
+  models?: TurnModel[];
+  usage?: TurnUsage;
+  subagents?: SubagentUsage[];
   compacted: boolean;
   largest: ContextItem[];
   skippedItems: number;
@@ -121,6 +148,8 @@ export type ContextSnapshot = {
     rolloutBytes: number | null; // rollout size this snapshot was read at
   } | null;
   contextWindow: number | null;
+  // Current window usage, including the count Codex records after compaction.
+  contextUsed?: number | null;
   exactTokens: boolean;
 
   // First request of the thread: what was fixed before the first reply.
@@ -169,6 +198,7 @@ export type ContextSnapshot = {
   problems: Problem[]; // most severe first
   recentTurns?: ContextTurn[];
   turnCount?: number;
+  modelUsage?: ModelUsage;
   notes: string[]; // lesser observations that need no action
   errors: string[];
   generatedAt: number;

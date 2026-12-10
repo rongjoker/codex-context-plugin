@@ -1,13 +1,14 @@
-# Codex Context Dev
+# ShowMeTheTokens
 
-Development fork of [Codex Context](https://github.com/nnixaa/codex-context-plugin), distributed under its MIT license. The plugin shows what fills a Codex thread's context.
+A local Codex sidebar for inspecting context-window usage, session token totals, and per-turn usage for the main agent and its subagents. ShowMeTheTokens is a development fork of [Codex Context](https://github.com/nnixaa/codex-context-plugin), distributed under its MIT license.
 
-<img src="docs/screenshot.png" width="420" alt="Upstream Context tab beside a thread">
+<img src="docs/screenshot.jpg" width="420" alt="ShowMeTheTokens sidebar showing context-window usage, model token totals, and turn history in a demo thread">
 
 ## What it shows
 
 - **What's in context.** The conversation, tools, the skills catalog, Codex's system prompt and AGENTS.md, as a chart of the latest request.
-- **Turn history.** The sidebar shows the first sentence of the user's prompt, shortened to fit, with elapsed time and the change in input tokens below it. Prompt titles are exclusive to the sidebar. Timing starts when Codex begins processing, includes tool calls and waits, and updates for the unfinished latest turn. The list starts with five turns and can load earlier ones. Open each turn for its number, recorded start, status, input count, and largest recorded text items. MCP results show the server and tool where the transcript provides enough information.
+- **Model usage.** Each model shows `uncached input + output / total tokens` across the chat and its linked subagents. Each number uses its own K or M unit. Total tokens include cached input.
+- **Turn history.** The heading shows the total turn count. A compact line below each prompt shows elapsed time and input token change when available. Prompt titles are exclusive to the sidebar. Expand a turn to see recorded usage by model and reasoning effort, including input, cache, and output counts for both the main agent and linked subagents. The list starts with five turns and can load earlier ones. MCP results show the server and tool where the transcript provides enough information.
 - **Copy /compact.** Copies the native command so you can paste it into the chat and run it. If clipboard access is unavailable, type `/compact` in the chat.
 - **Messages until compaction.** About how many more messages fit before Codex compacts the thread and keeps only a summary.
 - **Issues.** Each one is a row with its cost per request; ⓘ explains why and how it was measured. A colored count next to the title shows when there are any.
@@ -18,7 +19,7 @@ Development fork of [Codex Context](https://github.com/nnixaa/codex-context-plug
   - The context is close to full.
 - **Every skill.** Its source (your folder, a plugin, built in), tokens and when you last used it, unused first, with a switch to turn it off.
 
-Open it from a thread's side panel with `+` → **Context Dev**, or select **Context Dev** from the composer's `@` menu and ask what is using the current context.
+Open it from a thread's side panel with `+` → **ShowMeTheTokens**, or select **ShowMeTheTokens** from the composer's `@` menu and ask what is using the current context.
 
 ## Install
 
@@ -29,7 +30,7 @@ codex plugin marketplace add .
 codex plugin add context-dev@rongjoker-context
 ```
 
-Run these commands from this repository. Quit and reopen the app, then open any thread and add **Context Dev** from the side panel's `+` menu.
+Run these commands from this repository. `context-dev@rongjoker-context` is the installation ID. After restarting Codex, search for **ShowMeTheTokens** in the side panel's `+` menu.
 
 Update:
 
@@ -50,7 +51,9 @@ codex plugin marketplace remove rongjoker-context
 
 ## How it measures
 
-Input totals come from the `token_count` events recorded by Codex. The plugin counts visible text with the o200k tokenizer or estimates it from UTF-8 bytes if the tokenizer is unavailable. Conversation is a residual estimate. Tools estimates tool definitions and protocol framing from the first request. The recent-turn item counts cover recorded text in each turn and do not reconcile to the request total. Images and unrecorded nested tool calls have no individual counts.
+The context ring shows the latest context-window occupancy. Model usage adds tokens from individual requests throughout the session. The same cached prefix can contribute to the session total each time a request reuses it. Codex reports plan limits and credits in its own usage view.
+
+Request totals and cache counts come from Codex's local `token_count` events. The plugin measures visible text with the o200k tokenizer or estimates it from UTF-8 bytes if the tokenizer is unavailable. Conversation is a residual estimate. Tools estimates tool definitions and protocol framing from the first request. Individual turn items cover recorded text. Images and unrecorded nested tool calls have no individual counts.
 
 Issues marked "Measured" come from that data. The rest use a threshold the plugin chose, and ⓘ says so. The messages-left estimate assumes each message adds 1.5× your recent average; checked against past threads, it's right on average but one heavy message can shift it by a few.
 
@@ -89,7 +92,8 @@ codex plugin add context-dev@rongjoker-context
 ## Limitations
 
 - Codex only. Linux and Windows paths are handled but untested.
-- When the start of a thread's history is missing from `~/.codex/sessions`, only the latest totals are shown.
+- Missing history can limit context and usage breakdowns. When a model has no complete record of cache counts, its uncached total appears as `—`. Subagent usage appears in a turn when Codex recorded the turn linkage.
+- Reading compressed session logs for model usage requires Node.js 22.15+.
 - Tools are one number: Codex doesn't record which tool definitions went into a request, so the plugin measures them as what's left.
 
 ## License
