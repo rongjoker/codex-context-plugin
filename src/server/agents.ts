@@ -9,7 +9,7 @@ import type { AgentsFile, ContextSnapshot } from "../types.js";
 import type { Settings } from "./config.js";
 import { countTokens } from "./tokens.js";
 
-export type LoadedAgents = { text: string; directory: string | null };
+export type LoadedAgents = { text: string; directory: string | null; recordedAt?: string };
 
 const OVERRIDE = "AGENTS.override.md";
 const DEFAULT = "AGENTS.md";
@@ -24,7 +24,7 @@ const trim = (text: string) => text.replace(EDGES, "");
 
 // `loaded` is the text that would reach the model now: trimmed for the global file, cut to
 // the remaining byte budget for project files.
-type Found = { file: AgentsFile; loaded: string | null; loadedBytes: number };
+type Found = { file: AgentsFile; loaded: string | null };
 
 const home = homedir();
 const tildify = (path: string) => (path === home || path.startsWith(home + sep) ? "~" + path.slice(home.length) : path);
@@ -70,7 +70,7 @@ async function globalFiles(): Promise<Found[]> {
       file.shadowedBy = winner;
     } else if (!text) file.status = "empty";
     else winner = path;
-    found.push({ file, loaded: file.status === "full" ? text : null, loadedBytes: file.status === "full" ? Buffer.byteLength(text) : 0 });
+    found.push({ file, loaded: file.status === "full" ? text : null });
   }
   return found;
 }
@@ -118,7 +118,7 @@ async function projectFiles(cwd: string, root: string | null, settings: Settings
       if (winner) {
         file.status = "shadowed";
         file.shadowedBy = winner;
-        found.push({ file, loaded: null, loadedBytes: 0 });
+        found.push({ file, loaded: null });
         continue;
       }
       winner = path;
@@ -131,7 +131,7 @@ async function projectFiles(cwd: string, root: string | null, settings: Settings
         remaining -= kept.length;
       }
       const loads = file.status === "full" || file.status === "truncated";
-      found.push({ file, loaded: loads ? text : null, loadedBytes: loads ? kept.length : 0 });
+      found.push({ file, loaded: loads ? text : null });
     }
   }
   return found;
@@ -212,6 +212,22 @@ export async function agentsReport(
   }
   if (!unmatched.length && rest) unattributed += countTokens(rest);
 
+  const selected = projects.filter(({ file }) => file.status !== "shadowed" && file.status !== "empty");
+  const cut = selected.filter(({ file }) => file.status === "truncated" || file.status === "dropped");
+  if (cut.length) {
+    const time = Date.parse(loaded?.recordedAt ?? "");
+    const expected = contributing.map(({ loaded }) => trim(loaded!)).join("\n\n");
+    // The rollout only records combined text. Match that text and require the selected
+    // files to predate it before attributing today's predicted cutoff to this thread.
+    const corroborated = loaded?.directory === cwd && Number.isFinite(time) && trim(projectText) === expected
+      && (await Promise.all(selected.map(async ({ file }) => {
+        const info = await stat(file.path).catch(() => null);
+        return info !== null && Math.max(info.mtimeMs, info.ctimeMs) <= time;
+      }))).every(Boolean);
+    if (corroborated) for (const { file } of cut) file.historicalCutoff = true;
+    else notes.push("The project instructions would exceed today's file budget. This thread's log does not confirm a cutoff.");
+  }
+
   let loadedTokens = 0;
   if (loaded?.text) loadedTokens = countTokens(render(loaded.text, loaded.directory));
   else if (!loaded && (global || contributing.length)) {
@@ -230,7 +246,7 @@ export async function agentsReport(
     agents: {
       files: [...globals, ...projects].map((f) => f.file),
       projectRoot: root,
-      projectBytes: contributing.reduce((sum, f) => sum + f.loadedBytes, 0),
+      projectBytes: selected.reduce((sum, f) => sum + f.file.bytes, 0),
       projectBudget: settings.projectDocMaxBytes,
       loadedTokens,
     },

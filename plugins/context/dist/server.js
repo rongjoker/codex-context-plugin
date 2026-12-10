@@ -37305,7 +37305,7 @@ function messagesLeftText(left) {
 }
 
 // src/server/snapshot.ts
-import { stat as stat5 } from "node:fs/promises";
+import { stat as stat4 } from "node:fs/promises";
 
 // src/server/codexdb.ts
 import { join as join2 } from "node:path";
@@ -37459,7 +37459,7 @@ async function globalFiles() {
       file2.shadowedBy = winner;
     } else if (!text) file2.status = "empty";
     else winner = path;
-    found.push({ file: file2, loaded: file2.status === "full" ? text : null, loadedBytes: file2.status === "full" ? Buffer.byteLength(text) : 0 });
+    found.push({ file: file2, loaded: file2.status === "full" ? text : null });
   }
   return found;
 }
@@ -37501,7 +37501,7 @@ async function projectFiles(cwd, root, settings) {
       if (winner) {
         file2.status = "shadowed";
         file2.shadowedBy = winner;
-        found.push({ file: file2, loaded: null, loadedBytes: 0 });
+        found.push({ file: file2, loaded: null });
         continue;
       }
       winner = path;
@@ -37514,7 +37514,7 @@ async function projectFiles(cwd, root, settings) {
         remaining -= kept.length;
       }
       const loads = file2.status === "full" || file2.status === "truncated";
-      found.push({ file: file2, loaded: loads ? text : null, loadedBytes: loads ? kept.length : 0 });
+      found.push({ file: file2, loaded: loads ? text : null });
     }
   }
   return found;
@@ -37582,6 +37582,18 @@ async function agentsReport(cwd, loaded, settings) {
     found.file.tokens = unmatched.length === 1 ? countTokens(rest) : countTokens(found.loaded);
   }
   if (!unmatched.length && rest) unattributed += countTokens(rest);
+  const selected = projects.filter(({ file: file2 }) => file2.status !== "shadowed" && file2.status !== "empty");
+  const cut = selected.filter(({ file: file2 }) => file2.status === "truncated" || file2.status === "dropped");
+  if (cut.length) {
+    const time3 = Date.parse(loaded?.recordedAt ?? "");
+    const expected = contributing.map(({ loaded: loaded2 }) => trim(loaded2)).join("\n\n");
+    const corroborated = loaded?.directory === cwd && Number.isFinite(time3) && trim(projectText) === expected && (await Promise.all(selected.map(async ({ file: file2 }) => {
+      const info = await stat(file2.path).catch(() => null);
+      return info !== null && Math.max(info.mtimeMs, info.ctimeMs) <= time3;
+    }))).every(Boolean);
+    if (corroborated) for (const { file: file2 } of cut) file2.historicalCutoff = true;
+    else notes.push("The project instructions would exceed today's file budget. This thread's log does not confirm a cutoff.");
+  }
   let loadedTokens = 0;
   if (loaded?.text) loadedTokens = countTokens(render(loaded.text, loaded.directory));
   else if (!loaded && (global || contributing.length)) {
@@ -37598,7 +37610,7 @@ async function agentsReport(cwd, loaded, settings) {
     agents: {
       files: [...globals, ...projects].map((f2) => f2.file),
       projectRoot: root,
-      projectBytes: contributing.reduce((sum, f2) => sum + f2.loadedBytes, 0),
+      projectBytes: selected.reduce((sum, f2) => sum + f2.file.bytes, 0),
       projectBudget: settings.projectDocMaxBytes,
       loadedTokens
     },
@@ -38445,7 +38457,7 @@ async function modelLimits(model) {
 // src/server/rollout.ts
 import { createReadStream } from "node:fs";
 import { readdir, stat as stat3 } from "node:fs/promises";
-import { dirname as dirname3, join as join5 } from "node:path";
+import { dirname as dirname3, join as join6 } from "node:path";
 import * as zlib from "node:zlib";
 
 // src/server/activity.ts
@@ -38672,6 +38684,123 @@ var RecentActivity = class {
   }
 };
 
+// src/server/skills.ts
+import { join as join5 } from "node:path";
+var LOCATORS = [" (file: ", " (executor package: ", " (cloud package: ", " (custom resource: "];
+var MAX_CONFIGURED_BUDGET = 1e4;
+var WINDOW_PERCENT = 2;
+var approx = (text) => Math.ceil(Buffer.byteLength(text) / 4);
+var units = (line) => approx(line + "\n");
+var skillLocationKey = (path) => path.replace(/\\/g, "/").replace(/(\/plugins\/cache\/[^/]+\/[^/]+\/)[^/]+(?=\/skills\/)/, "$1");
+var PLAIN_INTRO = "A skill is a set of instructions provided through a `SKILL.md` source. Below is the list of skills that can be used. Each entry includes a name, description, and source locator. `file` locators are on the host filesystem, `executor package` locators are owned by their execution environment, `cloud package` locators are opaque package identifiers, and `custom resource` locators use their provider's access mechanism.";
+function rootsOverhead(lines) {
+  const top = lines.indexOf("## Skills");
+  const available = lines.indexOf("### Available skills");
+  if (top < 0 || available < top || !lines.includes("### Skill roots")) return 0;
+  const aliased = `
+${lines.slice(top, available + 1).join("\n")}
+`;
+  const plain = `
+${["## Skills", PLAIN_INTRO, "### Available skills"].join("\n")}
+`;
+  return Math.max(0, approx(aliased) - approx(plain));
+}
+var ROOT = /^- `(r\d+)` = `(.+)`$/;
+var AVAILABLE = "### Available skills";
+var ADDED = "### Added or updated skills";
+var REMOVED = "### Removed skills";
+function skillMessageKind(text) {
+  if (/^## Host skills update\s*$/m.test(text)) return "update";
+  return /^### Available skills:?\s*$/m.test(text) ? "full" : null;
+}
+function parseLine(line, roots) {
+  let head = line.slice(2);
+  let path = null;
+  const cut = Math.max(...LOCATORS.map((locator) => head.lastIndexOf(locator)));
+  if (cut >= 0 && head.endsWith(")")) {
+    const locator = head.slice(cut + 2, -1);
+    if (locator.startsWith("file: ")) {
+      const file2 = locator.slice(6);
+      const slash = file2.indexOf("/");
+      const alias = slash > 0 ? roots.get(file2.slice(0, slash)) : void 0;
+      path = alias ? join5(alias, file2.slice(slash + 1)) : file2.startsWith("/") ? file2 : null;
+    }
+    head = head.slice(0, cut);
+  }
+  const at = head.indexOf(": ");
+  const name = at >= 0 ? head.slice(0, at) : head.replace(/:$/, "");
+  const namespace = name.indexOf(":");
+  return { name, plugin: namespace > 0 ? name.slice(0, namespace) : null, path, description: at >= 0 ? head.slice(at + 2) : "" };
+}
+function skillsReport(catalog, settings, contextWindow, updates = [], host) {
+  const lines = catalog?.split("\n") ?? [];
+  let entries2 = [];
+  const roots = new Map(Object.entries(host?.roots ?? {}));
+  const apply = (message3, update2) => {
+    let section = "";
+    for (const line of message3) {
+      if (line.startsWith("#")) section = line.trim().replace(/:$/, "");
+      else if (section === "### Skill roots") {
+        const root = ROOT.exec(line);
+        if (root) roots.set(root[1], root[2]);
+      } else if (line.startsWith("- ") && (section === AVAILABLE || update2 && (section === ADDED || section === REMOVED))) {
+        const parsed = parseLine(line, roots);
+        const matching = (entry) => entry.name === parsed.name && (!parsed.path || !!entry.path && skillLocationKey(entry.path) === skillLocationKey(parsed.path));
+        if (section === REMOVED) {
+          if (parsed.path || entries2.filter(matching).length === 1) entries2 = entries2.filter((entry) => !matching(entry));
+        } else {
+          const entry = { ...parsed, tokens: countTokens(line), units: units(line) };
+          const at = update2 ? entries2.findIndex(matching) : -1;
+          if (at >= 0) entries2[at] = entry;
+          else entries2.push(entry);
+        }
+      }
+    }
+  };
+  if (host?.includeInstructions !== false) {
+    apply(lines, false);
+    for (const text of updates) apply(text.split("\n"), true);
+    const shown = /* @__PURE__ */ new Set();
+    let hasHostPaths = false;
+    for (const [key, entry] of Object.entries(host?.entries ?? {})) {
+      try {
+        const [owner, , path] = JSON.parse(key);
+        if (owner !== "host" || typeof path !== "string") continue;
+        hasHostPaths = true;
+        if (entry?.shown) shown.add(path);
+      } catch {
+      }
+    }
+    if (hasHostPaths) entries2 = entries2.filter((entry) => !entry.path || shown.has(entry.path));
+  }
+  const budgetUnits = settings.skillsMaxTokens ? Math.min(settings.skillsMaxTokens, MAX_CONFIGURED_BUDGET) : contextWindow ? Math.max(1, Math.floor(contextWindow * WINDOW_PERCENT / 100)) : null;
+  const totalUnits = host?.includeInstructions === false ? 0 : host?.usage?.tokens ?? rootsOverhead(lines) + entries2.reduce((sum, e) => sum + e.units, 0);
+  const off = new Set(settings.disabledSkills.map(skillLocationKey));
+  const duplicateGroups = findDuplicateSkills(entries2.filter(({ path }) => !path || !off.has(skillLocationKey(path))));
+  return {
+    entries: entries2,
+    tokens: entries2.reduce((sum, e) => sum + e.tokens, 0),
+    units: totalUnits,
+    budgetUnits,
+    duplicates: [...new Set(duplicateGroups.flatMap((group) => group.entries.map((entry) => entry.name)))],
+    duplicateGroups,
+    descriptionsOmitted: host?.includeInstructions !== false && host?.instructionsSent !== false && host?.omitDescriptions === true
+  };
+}
+function findDuplicateSkills(entries2) {
+  const groups = /* @__PURE__ */ new Map();
+  const names = new Set(entries2.map(({ name }) => name));
+  for (const { name, path, tokens } of entries2) {
+    const base = name.split(":", 1)[0];
+    const key = name === `${base}:${base}` && names.has(base) ? base : name;
+    const group = groups.get(key) ?? [];
+    group.push({ name, path, tokens });
+    groups.set(key, group);
+  }
+  return [...groups].filter(([, group]) => group.length > 1).map(([name, entries3]) => ({ name, entries: entries3 }));
+}
+var catalogFull = (skills) => skills.descriptionsOmitted === true;
+
 // src/server/rollout.ts
 var GROWTH_TURNS = 5;
 var TAGS = [
@@ -38695,8 +38824,8 @@ function blockKey(role, text) {
 }
 var AGENTS_HEADER = "# AGENTS.md instructions";
 var REPLACED = "These AGENTS.md instructions replace all previously provided AGENTS.md instructions.\n\n";
-var REMOVED = "The previously provided AGENTS.md instructions no longer apply.";
-function agentsFromMessage(part) {
+var REMOVED2 = "The previously provided AGENTS.md instructions no longer apply.";
+function agentsFromMessage(part, recordedAt) {
   const newline = part.indexOf("\n");
   const header = newline < 0 ? part : part.slice(0, newline);
   const directory = header.startsWith(`${AGENTS_HEADER} for `) ? header.slice(AGENTS_HEADER.length + 5) : null;
@@ -38704,7 +38833,7 @@ function agentsFromMessage(part) {
   const close = part.lastIndexOf("\n</INSTRUCTIONS>");
   let text = open4 >= 0 && close > open4 ? part.slice(open4 + 15, close) : "";
   if (text.startsWith(REPLACED)) text = text.slice(REPLACED.length);
-  return { text: text === REMOVED ? "" : text, directory };
+  return { text: text === REMOVED2 ? "" : text, directory, recordedAt };
 }
 function mergePatch(target, patch) {
   if (patch === null || typeof patch !== "object" || Array.isArray(patch)) return patch;
@@ -38752,8 +38881,10 @@ var Parser = class {
   firstSystemTokens = null;
   systemTokens = 0;
   world = null;
+  agentsRecordedAt;
   lastAgents = null;
   lastSkills = null;
+  skillUpdates = [];
   lastTotal = null;
   turnBase = null;
   // context size the current turn grows from
@@ -38828,7 +38959,7 @@ var Parser = class {
         return;
       }
       case "response_item":
-        return this.item(payload);
+        return this.item(payload, record3.timestamp);
       case "event_msg":
         if (payload?.type === "token_count") this.tokenCount(payload.info);
         else if (payload?.type === "task_started") {
@@ -38841,7 +38972,7 @@ var Parser = class {
         } else if (payload?.type === "turn_aborted") this.activity.finish("interrupted", payload, record3.timestamp);
         return;
       case "world_state":
-        return this.worldState(payload);
+        return this.worldState(payload, record3.timestamp);
     }
   }
   meta(payload) {
@@ -38852,7 +38983,7 @@ var Parser = class {
     this.systemTokens = countTokens(text);
     this.firstSystemTokens ??= this.systemTokens;
   }
-  add(key, text, ledger = this.ledger) {
+  add(key, text, ledger = this.ledger, timestamp) {
     const tokens = countTokens(text);
     if (this.collecting) this.startBlocks.set(key, (this.startBlocks.get(key) ?? 0) + tokens);
     const tally = ledger.get(key);
@@ -38864,16 +38995,32 @@ var Parser = class {
         tally.request = this.request;
       }
     }
-    if (ledger !== this.ledger) return;
-    if (key === "agents") this.lastAgents = text;
-    else if (key === "skills") this.lastSkills = text;
+    if (key === "skills") {
+      const counts = ledger.get(key);
+      const sent = counts.skillMessages ?? { full: 0, firstFullTokens: null, fullTokens: 0, updates: 0, updateTokens: 0 };
+      const kind = skillMessageKind(text);
+      counts.skillMessages = kind === "full" ? {
+        ...sent,
+        full: sent.full + 1,
+        firstFullTokens: sent.firstFullTokens ?? tokens,
+        fullTokens: sent.fullTokens + tokens
+      } : kind === "update" ? { ...sent, updates: sent.updates + 1, updateTokens: sent.updateTokens + tokens } : sent;
+      if (ledger !== this.ledger) return;
+      if (kind === "full") {
+        this.lastSkills = text;
+        this.skillUpdates = [];
+      } else if (kind === "update") this.skillUpdates.push(text);
+    } else if (ledger === this.ledger && key === "agents") {
+      this.lastAgents = text;
+      this.agentsRecordedAt = timestamp;
+    }
   }
-  parts(message3, first, ledger = this.ledger) {
+  parts(message3, first, ledger = this.ledger, timestamp) {
     const userParts = [];
     for (const part of Array.isArray(message3.content) ? message3.content : []) {
       if (typeof part?.text !== "string") continue;
       const key = blockKey(message3.role ?? "", part.text);
-      if (key) this.add(key, part.text, ledger);
+      if (key) this.add(key, part.text, ledger, timestamp);
       else {
         if (first) this.userTokens += countTokens(part.text);
         userParts.push({ text: part.text });
@@ -38881,13 +39028,13 @@ var Parser = class {
     }
     return userParts;
   }
-  item(payload) {
+  item(payload, timestamp) {
     if (payload?.type === "message") {
       if (payload.role === "assistant") {
         this.modelOutput();
         this.activity.message(payload);
       } else if (payload.role === "developer" || payload.role === "user") {
-        const parts = this.parts(payload, this.collecting);
+        const parts = this.parts(payload, this.collecting, this.ledger, timestamp);
         if (payload.role === "user") this.activity.message(payload, parts);
       }
     } else if (typeof payload?.type === "string" && (payload.type === "reasoning" || payload.type.endsWith("_call"))) {
@@ -39002,19 +39149,20 @@ var Parser = class {
     this.latest = {
       inputTokens: input2,
       systemTokens: this.systemTokens,
-      ledger: new Map([...this.ledger].map(([key, t]) => [key, { tokens: t.tokens, copies: t.copies }])),
+      ledger: new Map([...this.ledger].map(([key, t]) => [key, { ...t }])),
       base: this.compaction,
       compactions: this.compactions
     };
     this.request++;
   }
-  worldState(payload) {
+  worldState(payload, timestamp) {
     const state = payload?.state;
     if (!state || typeof state !== "object") return;
     if (payload.full || !this.world) this.world = {};
     for (const key of WORLD_KEYS) {
       if (!(key in state)) continue;
       const value = mergePatch(this.world[key], state[key]);
+      if (key === "agents_md" && typeof state[key]?.text === "string") this.agentsRecordedAt = timestamp;
       if (value === null) delete this.world[key];
       else this.world[key] = value;
     }
@@ -39052,7 +39200,7 @@ var Parser = class {
       }
     } catch {
     }
-    base.tallies = new Map([...tallies].map(([key, t]) => [key, { tokens: t.tokens, copies: t.copies }]));
+    base.tallies = tallies;
   }
   // One copy of each block survives a compaction; blocks sent after it add to those.
   blocksAt(latest) {
@@ -39061,7 +39209,19 @@ var Parser = class {
     for (const source of [base?.tallies, latest.ledger]) {
       for (const [key, t] of source ?? []) {
         const sum = blocks2.get(key) ?? { tokens: 0, copies: 0 };
-        blocks2.set(key, { tokens: sum.tokens + t.tokens, copies: sum.copies + t.copies });
+        let skillMessages = sum.skillMessages ?? t.skillMessages;
+        if (sum.skillMessages && t.skillMessages) {
+          const a = sum.skillMessages;
+          const b = t.skillMessages;
+          skillMessages = {
+            full: a.full + b.full,
+            firstFullTokens: a.firstFullTokens ?? b.firstFullTokens,
+            fullTokens: a.fullTokens + b.fullTokens,
+            updates: a.updates + b.updates,
+            updateTokens: a.updateTokens + b.updateTokens
+          };
+        }
+        blocks2.set(key, { tokens: sum.tokens + t.tokens, copies: sum.copies + t.copies, skillMessages });
       }
     }
     return blocks2;
@@ -39070,8 +39230,8 @@ var Parser = class {
     let agents = null;
     if (this.world) {
       const md = this.world.agents_md;
-      agents = { text: typeof md?.text === "string" ? md.text : "", directory: typeof md?.directory === "string" ? md.directory : null };
-    } else if (this.lastAgents !== null) agents = agentsFromMessage(this.lastAgents);
+      agents = { text: typeof md?.text === "string" ? md.text : "", directory: typeof md?.directory === "string" ? md.directory : null, recordedAt: this.agentsRecordedAt };
+    } else if (this.lastAgents !== null) agents = agentsFromMessage(this.lastAgents, this.agentsRecordedAt);
     else if (this.fromBase) agents = { text: "", directory: null };
     let skillsCatalog = null;
     const host = this.world?.host_skills;
@@ -39093,6 +39253,8 @@ var Parser = class {
       contextUsed: this.contextUsed,
       agents,
       skillsCatalog,
+      skillUpdates: typeof host?.body === "string" ? [] : [...this.skillUpdates],
+      hostSkills: host,
       historyMissing: !this.fromBase,
       recentTurns: activity.turns,
       recentTurnIds: activity.ids,
@@ -39170,11 +39332,11 @@ async function findFile(dir, match) {
     return null;
   }
   for (const entry of entries2) {
-    if (entry.isFile() && match(entry.name)) return join5(dir, entry.name);
+    if (entry.isFile() && match(entry.name)) return join6(dir, entry.name);
   }
   for (const entry of entries2) {
     if (!entry.isDirectory()) continue;
-    const found = await findFile(join5(dir, entry.name), match);
+    const found = await findFile(join6(dir, entry.name), match);
     if (found) return found;
   }
   return null;
@@ -39187,8 +39349,8 @@ async function findSegment(threadId, segmentId, near) {
   const suffix = segmentId === threadId ? `-${threadId}.jsonl` : `-${threadId}_${segmentId}.jsonl`;
   const match = (name) => name.startsWith("rollout-") && (name.endsWith(suffix) || name.endsWith(`${suffix}.zst`));
   const nearby = (await readdir(near).catch(() => [])).find(match);
-  let path = nearby ? join5(near, nearby) : null;
-  for (const root of [join5(codexHome(), "sessions"), join5(codexHome(), "archived_sessions")]) {
+  let path = nearby ? join6(near, nearby) : null;
+  for (const root of [join6(codexHome(), "sessions"), join6(codexHome(), "archived_sessions")]) {
     path ??= await findFile(root, match);
   }
   if (path) segmentPaths.set(key, path);
@@ -39315,230 +39477,6 @@ function readRollout(threadId, path, options = {}) {
   return run;
 }
 
-// src/server/skills.ts
-import { join as join7 } from "node:path";
-
-// src/server/skillusage.ts
-import { open as open2, readdir as readdir2, readFile as readFile3, stat as stat4 } from "node:fs/promises";
-import { join as join6 } from "node:path";
-var DAYS = 30;
-var CHUNK2 = 8 * 1024 * 1024;
-var NEWLINE2 = 10;
-var MARKERS = ["SKILL.md", "<skill>"].map((m2) => Buffer.from(m2));
-var HEAD2 = /"timestamp":"([^"]+)".*?"type":"([a-z_]+)","payload":\{(?:"type":"([a-z_]+)")?/;
-var TOOL_CALLS = /* @__PURE__ */ new Set(["function_call", "custom_tool_call", "local_shell_call"]);
-var SKILL_PATH = /[A-Za-z0-9_\-./~]*\/SKILL\.md/g;
-var CACHE_FILE = () => join6(cacheDir(), "skill-usage-v2.json");
-var cache2 = null;
-var running = null;
-function skillKey(path) {
-  const unix = path.replace(/\\/g, "/");
-  const plugin = /plugins\/cache\/[^/]+\/([^/]+)\/[^/]+\/skills\/([^/]+)\/SKILL\.md$/.exec(unix);
-  if (plugin) return `plugin:${plugin[1]}/${plugin[2]}`;
-  const own2 = /\.codex\/skills\/(.+)\/SKILL\.md$/.exec(unix);
-  if (own2) return own2[1];
-  const folder = /([^/]+)\/SKILL\.md$/.exec(unix);
-  return folder ? folder[1] : null;
-}
-function record2(hits, key, at) {
-  const hit = hits[key] ??= { uses: 0, lastUsed: 0 };
-  hit.uses++;
-  hit.lastUsed = Math.max(hit.lastUsed, at);
-}
-function scanLine(line, hits) {
-  if (!MARKERS.some((m2) => line.includes(m2))) return;
-  const head = line.toString("latin1", 0, Math.min(line.length, 400));
-  const match = HEAD2.exec(head);
-  if (!match) return;
-  const [, timestamp, type, payloadType] = match;
-  const at = Date.parse(timestamp);
-  if (!Number.isFinite(at) || type !== "response_item") return;
-  const text = line.toString("utf8");
-  if (payloadType && TOOL_CALLS.has(payloadType)) {
-    const seen = /* @__PURE__ */ new Set();
-    for (const path of text.match(SKILL_PATH) ?? []) {
-      const key = skillKey(path);
-      if (key && !seen.has(key)) {
-        seen.add(key);
-        record2(hits, key, at);
-      }
-    }
-  } else if (payloadType === "message" && text.includes('"role":"user"')) {
-    const path = /<skill>\\n<name>[^<]*<\/name>\\n<path>([^<]+)<\/path>/.exec(text)?.[1];
-    const key = path ? skillKey(path) : null;
-    if (key) record2(hits, key, at);
-  }
-}
-async function scanFrom(path, offset, hits) {
-  const handle = await open2(path, "r");
-  try {
-    let position = offset;
-    let carry = Buffer.alloc(0);
-    const chunk = Buffer.allocUnsafe(CHUNK2);
-    for (; ; ) {
-      const { bytesRead } = await handle.read(chunk, 0, CHUNK2, position);
-      if (bytesRead === 0) break;
-      position += bytesRead;
-      const data = carry.length ? Buffer.concat([carry, chunk.subarray(0, bytesRead)]) : chunk.subarray(0, bytesRead);
-      const end = data.lastIndexOf(NEWLINE2);
-      if (end < 0) {
-        carry = Buffer.from(data);
-        continue;
-      }
-      let start = 0;
-      for (let newline = data.indexOf(NEWLINE2); newline >= 0 && newline <= end; newline = data.indexOf(NEWLINE2, start)) {
-        scanLine(data.subarray(start, newline), hits);
-        start = newline + 1;
-      }
-      carry = Buffer.from(data.subarray(end + 1));
-    }
-    return position - carry.length;
-  } finally {
-    await handle.close();
-  }
-}
-async function* rollouts(dir) {
-  let entries2;
-  try {
-    entries2 = await readdir2(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const entry of entries2) {
-    const path = join6(dir, entry.name);
-    if (entry.isDirectory()) yield* rollouts(path);
-    else if (entry.isFile() && entry.name.endsWith(".jsonl")) yield path;
-  }
-}
-async function refresh() {
-  if (!cache2) {
-    try {
-      const parsed = JSON.parse(await readFile3(CACHE_FILE(), "utf8"));
-      if (parsed?.version === 2) cache2 = parsed;
-    } catch {
-    }
-    cache2 ??= { version: 2, files: {} };
-  }
-  const since = Date.now() - DAYS * 864e5;
-  const seen = /* @__PURE__ */ new Set();
-  let changed2 = false;
-  for (const root of [join6(codexHome(), "sessions"), join6(codexHome(), "archived_sessions")]) {
-    for await (const path of rollouts(root)) {
-      const info = await stat4(path).catch(() => null);
-      if (!info || info.mtimeMs < since) continue;
-      seen.add(path);
-      let entry = cache2.files[path];
-      if (!entry || info.size < entry.offset) entry = cache2.files[path] = { size: 0, offset: 0, hits: {} };
-      if (info.size === entry.size) continue;
-      entry.offset = await scanFrom(path, entry.offset, entry.hits);
-      entry.size = info.size;
-      changed2 = true;
-    }
-  }
-  for (const path of Object.keys(cache2.files)) {
-    if (!seen.has(path)) {
-      delete cache2.files[path];
-      changed2 = true;
-    }
-  }
-  if (changed2) await writeAtomic(CACHE_FILE(), JSON.stringify(cache2)).catch(() => {
-  });
-  const usage = /* @__PURE__ */ new Map();
-  for (const entry of Object.values(cache2.files)) {
-    for (const [key, hit] of Object.entries(entry.hits)) {
-      if (hit.lastUsed < since) continue;
-      const sum = usage.get(key) ?? { uses: 0, lastUsed: 0 };
-      usage.set(key, { uses: sum.uses + hit.uses, lastUsed: Math.max(sum.lastUsed, hit.lastUsed) });
-    }
-  }
-  return usage;
-}
-var USAGE_DAYS = DAYS;
-function skillUsage() {
-  running ??= refresh().finally(() => {
-    running = null;
-  });
-  return running;
-}
-
-// src/server/skills.ts
-var LOCATORS = [" (file: ", " (executor package: ", " (cloud package: ", " (custom resource: "];
-var MAX_CONFIGURED_BUDGET = 1e4;
-var WINDOW_PERCENT = 2;
-var FULL = 0.97;
-var approx = (text) => Math.ceil(Buffer.byteLength(text) / 4);
-var units = (line) => approx(line + "\n");
-var PLAIN_INTRO = "A skill is a set of instructions provided through a `SKILL.md` source. Below is the list of skills that can be used. Each entry includes a name, description, and source locator. `file` locators are on the host filesystem, `executor package` locators are owned by their execution environment, `cloud package` locators are opaque package identifiers, and `custom resource` locators use their provider's access mechanism.";
-function rootsOverhead(lines) {
-  const top = lines.indexOf("## Skills");
-  const available = lines.indexOf("### Available skills");
-  if (top < 0 || available < top || !lines.includes("### Skill roots")) return 0;
-  const aliased = `
-${lines.slice(top, available + 1).join("\n")}
-`;
-  const plain = `
-${["## Skills", PLAIN_INTRO, "### Available skills"].join("\n")}
-`;
-  return Math.max(0, approx(aliased) - approx(plain));
-}
-var ROOT = /^- `(r\d+)` = `(.+)`$/;
-function parseLine(line, roots) {
-  let head = line.slice(2);
-  let path = null;
-  const cut = Math.max(...LOCATORS.map((locator) => head.lastIndexOf(locator)));
-  if (cut >= 0 && head.endsWith(")")) {
-    const locator = head.slice(cut + 2, -1);
-    if (locator.startsWith("file: ")) {
-      const file2 = locator.slice(6);
-      const slash = file2.indexOf("/");
-      const alias = slash > 0 ? roots.get(file2.slice(0, slash)) : void 0;
-      path = alias ? join7(alias, file2.slice(slash + 1)) : file2.startsWith("/") ? file2 : null;
-    }
-    head = head.slice(0, cut);
-  }
-  const at = head.indexOf(": ");
-  const name = at >= 0 ? head.slice(0, at) : head.replace(/:$/, "");
-  const namespace = name.indexOf(":");
-  return { name, plugin: namespace > 0 ? name.slice(0, namespace) : null, path, description: at >= 0 ? head.slice(at + 2) : "" };
-}
-function skillsReport(catalog, settings, contextWindow) {
-  const lines = catalog?.split("\n") ?? [];
-  const entries2 = [];
-  const roots = /* @__PURE__ */ new Map();
-  let section = "";
-  for (const line of lines) {
-    if (line.startsWith("#")) section = line;
-    else if (section === "### Skill roots") {
-      const root = ROOT.exec(line);
-      if (root) roots.set(root[1], root[2]);
-    } else if (section === "### Available skills" && line.startsWith("- ")) {
-      entries2.push({ ...parseLine(line, roots), tokens: countTokens(line), units: units(line) });
-    }
-  }
-  const budgetUnits = settings.skillsMaxTokens ? Math.min(settings.skillsMaxTokens, MAX_CONFIGURED_BUDGET) : contextWindow ? Math.max(1, Math.floor(contextWindow * WINDOW_PERCENT / 100)) : null;
-  const totalUnits = rootsOverhead(lines) + entries2.reduce((sum, e) => sum + e.units, 0);
-  const off = new Set(settings.disabledSkills.map(skillKey));
-  const counts = /* @__PURE__ */ new Map();
-  for (const { name, path } of entries2) {
-    if (path && off.has(skillKey(path))) continue;
-    counts.set(name, (counts.get(name) ?? 0) + 1);
-  }
-  const duplicates = [];
-  for (const [name, n] of counts) {
-    if (n > 1) duplicates.push(name);
-    const namespaced = `${name}:${name}`;
-    if (!name.includes(":") && counts.has(namespaced)) duplicates.push(name, namespaced);
-  }
-  return {
-    entries: entries2,
-    tokens: entries2.reduce((sum, e) => sum + e.tokens, 0),
-    units: totalUnits,
-    budgetUnits,
-    duplicates: [...new Set(duplicates)]
-  };
-}
-var catalogFull = (skills) => skills.budgetUnits != null && skills.units >= skills.budgetUnits * FULL;
-
 // src/server/problems.ts
 var CONTEXT_FULL = 0.75;
 var AGENTS_LARGE_TOKENS = 2e3;
@@ -39569,7 +39507,7 @@ function contextFull({ now, contextWindow, contextUsed }) {
   };
 }
 function agentsCut({ agents }) {
-  const cut = agents.files.filter((f2) => f2.status === "truncated" || f2.status === "dropped");
+  const cut = agents.files.filter((f2) => f2.historicalCutoff);
   if (!cut.length) return null;
   const lost = cut.reduce((sum, f2) => sum + Math.max(0, f2.fileTokens - f2.tokens), 0);
   return {
@@ -39579,7 +39517,7 @@ function agentsCut({ agents }) {
     cost: `${k2(lost)} ignored`,
     tip: "Shorten it or move parts into skills",
     why: `Project AGENTS.md files share a ${kb(agents.projectBudget)} limit and add up to ${kb(agents.projectBytes)}, so the rest never reaches the model. ${cut.map((f2) => f2.status === "dropped" ? `${f2.display} is skipped.` : `${f2.display} is cut off.`).join(" ")}`,
-    evidence: "Codex's project_doc_max_bytes rule (32,768 bytes by default), checked against Codex's source.",
+    evidence: "The logged instructions match the budgeted file text, and the selected files predate the log entry.",
     basis: "measured",
     panel: null,
     weight: lost
@@ -39587,7 +39525,8 @@ function agentsCut({ agents }) {
 }
 function skillsFull({ skills, now }) {
   if (!catalogFull(skills)) return null;
-  const tokens = now?.blocks.find((b) => b.key === "skills")?.tokens ?? skills.tokens;
+  const block = now?.blocks.find((b) => b.key === "skills");
+  const tokens = block?.skillMessages?.full === 1 && !block.skillMessages.updates ? block.tokens : skills.tokens;
   const largest = [...skills.entries].sort((a, b) => b.tokens - a.tokens).slice(0, TOP_SKILLS);
   const budget = skills.budgetUnits;
   return {
@@ -39596,46 +39535,44 @@ function skillsFull({ skills, now }) {
     title: "Skills catalog full",
     cost: perRequest(tokens),
     tip: "Turn off skills you haven't used lately",
-    why: `${skills.entries.length} skills fill the whole budget (${int2(skills.units)} of ${int2(budget)}), so Codex shortens every skill description to fit.${largest.length ? ` Largest: ${largest.map((s) => s.name).join(", ")}.` : ""}`,
-    evidence: "Budget is 2% of the model's context window, counted the way Codex does: (bytes + 1) / 4 per catalog line.",
+    why: `Codex omitted descriptions in this ${skills.entries.length}-skill catalog.${budget === null ? "" : ` It reports ${int2(skills.units)} of ${int2(budget)} budget units.`}${largest.length ? ` Largest: ${largest.map((s) => s.name).join(", ")}.` : ""}`,
+    evidence: "Codex recorded that it omitted skill descriptions for this catalog.",
     basis: "measured",
     panel: "unused-skills",
     weight: tokens
   };
 }
 function skillsDuplicated({ skills }) {
-  const names = skills.duplicates.filter((name) => !name.includes(":"));
+  const groups = skills.duplicateGroups ?? findDuplicateSkills(skills.entries);
+  const names = groups.map((group) => group.name);
   if (!names.length) return null;
-  const copies = names.map((name) => {
-    const standalone = skills.entries.find((e) => e.name === name);
-    const plugin = skills.entries.find((e) => e.name === `${name}:${name}`);
-    return { name, extra: Math.min(standalone?.tokens ?? 0, plugin?.tokens ?? 0) };
-  });
-  const extra = copies.reduce((sum, c) => sum + c.extra, 0);
+  const extra = groups.reduce((sum, { entries: entries2 }) => sum + entries2.reduce((total2, e) => total2 + e.tokens, 0) - Math.max(...entries2.map((e) => e.tokens)), 0);
   return {
     id: "skills-duplicated",
     severity: "low",
-    title: names.length === 1 ? "Duplicate skill" : `${names.length} duplicate skills`,
+    title: names.length === 1 ? "Duplicate skill name" : `${names.length} duplicate skill names`,
     cost: perRequest(extra),
-    tip: "Turn off one copy of each",
-    why: `${list(names)} ${names.length === 1 ? "is" : "are each"} installed twice, on ${names.length === 1 ? "its" : "their"} own and inside a plugin, so the catalog lists ${names.length === 1 ? "it" : "them"} twice.`,
-    evidence: "The catalog lists both \u201Cname\u201D and \u201Cname:name\u201D. Matched by name, so most likely the same skill.",
+    tip: "Compare the listed copies before turning one off",
+    why: `${list(names)} ${names.length === 1 ? "appears" : "appear"} more than once. The estimate counts the extra catalog text if each group keeps its largest entry.`,
+    evidence: "Matched enabled catalog entries by their full name, including standalone \u201Cname\u201D paired with \u201Cname:name\u201D.",
     basis: "measured",
     panel: "duplicate-skills",
     weight: extra
   };
 }
 function resent({ now }) {
-  return (now?.blocks ?? []).filter((b) => (b.key === "agents" || b.key === "skills") && b.copies > 1).map((b) => {
-    const extra = b.tokens * (b.copies - 1);
+  return (now?.blocks ?? []).filter((b) => b.key === "agents" && b.copies > 1 || b.key === "skills" && (b.skillMessages?.full ?? 0) > 1).map((b) => {
+    const catalog = b.skillMessages;
+    const copies = catalog?.full ?? b.copies;
+    const extra = catalog ? catalog.fullTokens - (catalog.firstFullTokens ?? 0) : b.tokens * (copies - 1);
     return {
       id: `resent-${b.key}`,
       severity: b.key === "skills" ? "medium" : "low",
-      title: `${b.label} sent ${b.copies === 2 ? "twice" : `${b.copies} times`}`,
+      title: `${b.label} sent ${copies === 2 ? "twice" : `${copies} times`}`,
       cost: `+${perRequest(extra)}`,
       tip: "Start a new thread to drop old copies",
-      why: `${b.key === "skills" ? "Your skills changed after this thread started (a plugin was installed or updated, or a skill turned on or off)" : "AGENTS.md changed after this thread started"}, so Codex sent it again. Old copies stay in context until the thread is compacted.`,
-      evidence: `This thread's history holds ${b.copies} copies of it since the last compaction.`,
+      why: `This thread carries ${copies} ${b.key === "skills" ? "full versions of the skills catalog" : "copies of AGENTS.md"}. Earlier copies can stay in context until the thread is compacted.`,
+      evidence: catalog ? "Measured the logged full catalog messages after the first one. Incremental updates are counted separately." : `This thread's history holds ${copies} copies of it since the last compaction.`,
       basis: "measured",
       panel: null,
       weight: extra
@@ -39724,8 +39661,8 @@ function blocks(systemTokens, parts) {
   const all = new Map(parts);
   if (systemTokens) all.set("system", { tokens: systemTokens, copies: 1 });
   return ORDER.filter((key) => all.has(key)).map((key) => {
-    const { tokens, copies } = all.get(key);
-    return { key, label: LABELS[key], tokens: Math.round(tokens / copies), copies };
+    const { tokens, copies, skillMessages } = all.get(key);
+    return { key, label: LABELS[key], tokens: Math.round(tokens / copies), copies, ...skillMessages ? { skillMessages } : {} };
   });
 }
 var total = (list2) => list2.reduce((sum, b) => sum + b.tokens * b.copies, 0);
@@ -39823,7 +39760,7 @@ async function contextSnapshot(view, threadId, since, turnLimit) {
   if (settings.error) errors.push(settings.error);
   const row = found?.row ?? null;
   const historyPath = row?.rollout_path ? await readableRolloutPath(row.rollout_path) : null;
-  const rolloutBytes = historyPath && !historyPath.endsWith(".zst") ? (await stat5(historyPath).catch(() => null))?.size ?? null : null;
+  const rolloutBytes = historyPath && !historyPath.endsWith(".zst") ? (await stat4(historyPath).catch(() => null))?.size ?? null : null;
   let rollout = null;
   if (row && historyPath) {
     try {
@@ -39842,7 +39779,7 @@ async function contextSnapshot(view, threadId, since, turnLimit) {
   ]);
   const window2 = settings.contextWindow ?? limits?.contextWindow ?? null;
   const compaction = compactionOf(rollout, settings.autoCompactLimit ?? limits?.autoCompact ?? null, window2);
-  const skills = skillsReport(rollout?.skillsCatalog ?? null, settings, window2);
+  const skills = skillsReport(rollout?.skillsCatalog ?? null, settings, window2, rollout?.skillUpdates, rollout?.hostSkills);
   const contextWindow = rollout?.contextWindow ?? null;
   const recordedUsed = rollout?.contextUsed ?? null;
   const contextUsed = recordedUsed !== null && contextWindow !== null && contextWindow > 0 ? Math.min(recordedUsed, contextWindow) : recordedUsed;
@@ -39873,7 +39810,7 @@ async function contextSnapshot(view, threadId, since, turnLimit) {
 
 // src/server/wait.ts
 import { watch } from "node:fs";
-import { open as open3, stat as stat6 } from "node:fs/promises";
+import { open as open2, stat as stat5 } from "node:fs/promises";
 var MAX_WAIT_MS = 4e4;
 var SETTLE_MS = 400;
 var TAIL_BYTES = 64 * 1024;
@@ -39885,7 +39822,7 @@ async function rolloutPath(threadId) {
 }
 async function recordedTurnUpdate(path, from, to) {
   if (to - from > TAIL_BYTES) return true;
-  const handle = await open3(path, "r");
+  const handle = await open2(path, "r");
   try {
     const buffer = Buffer.alloc(to - from);
     await handle.read(buffer, 0, buffer.length, from);
@@ -39911,7 +39848,7 @@ function waitForTurnUpdate(path, size) {
       if (checking) return;
       checking = true;
       try {
-        const now = (await stat6(path)).size;
+        const now = (await stat5(path)).size;
         if (now < known) return done(true);
         if (now > known && await recordedTurnUpdate(path, known, now)) {
           settle2 ??= setTimeout(() => done(true), SETTLE_MS);
@@ -39948,7 +39885,7 @@ async function waitForChange(threadId, since, size) {
   if (!threadId) return since ? waitForThread(since) : { changed: false };
   const path = await rolloutPath(threadId);
   if (!path || path.endsWith(".zst")) return { changed: false };
-  const now = (await stat6(path).catch(() => null))?.size ?? 0;
+  const now = (await stat5(path).catch(() => null))?.size ?? 0;
   if (size !== void 0 && now < size) return { changed: true };
   if (size !== void 0 && now > size && await recordedTurnUpdate(path, size, now)) return { changed: true };
   return waitForTurnUpdate(path, now);
@@ -39956,7 +39893,7 @@ async function waitForChange(threadId, since, size) {
 
 // src/server/choices.ts
 import { readFile as readFile4, stat as stat7 } from "node:fs/promises";
-import { extname, join as join8, sep as sep2 } from "node:path";
+import { basename, dirname as dirname4, extname, join as join8, sep as sep2 } from "node:path";
 
 // src/server/appserver.ts
 import { spawn } from "node:child_process";
@@ -40052,6 +39989,149 @@ var AppServer = class {
   }
 };
 
+// src/server/skillusage.ts
+import { open as open3, readdir as readdir2, readFile as readFile3, stat as stat6 } from "node:fs/promises";
+import { join as join7 } from "node:path";
+var DAYS = 30;
+var CHUNK2 = 8 * 1024 * 1024;
+var NEWLINE2 = 10;
+var MARKERS = ["SKILL.md", "<skill>"].map((m2) => Buffer.from(m2));
+var HEAD2 = /"timestamp":"([^"]+)".*?"type":"([a-z_]+)","payload":\{(?:"type":"([a-z_]+)")?/;
+var TOOL_CALLS = /* @__PURE__ */ new Set(["function_call", "custom_tool_call", "local_shell_call"]);
+var SKILL_PATH = /[A-Za-z0-9_\-./~]*\/SKILL\.md/g;
+var CACHE_FILE = () => join7(cacheDir(), "skill-usage-v2.json");
+var cache2 = null;
+var running = null;
+function skillKey(path) {
+  const unix = path.replace(/\\/g, "/");
+  const plugin = /plugins\/cache\/[^/]+\/([^/]+)\/[^/]+\/skills\/([^/]+)\/SKILL\.md$/.exec(unix);
+  if (plugin) return `plugin:${plugin[1]}/${plugin[2]}`;
+  const own2 = /\.codex\/skills\/(.+)\/SKILL\.md$/.exec(unix);
+  if (own2) return own2[1];
+  const folder = /([^/]+)\/SKILL\.md$/.exec(unix);
+  return folder ? folder[1] : null;
+}
+function record2(hits, key, at) {
+  const hit = hits[key] ??= { uses: 0, lastUsed: 0 };
+  hit.uses++;
+  hit.lastUsed = Math.max(hit.lastUsed, at);
+}
+function scanLine(line, hits) {
+  if (!MARKERS.some((m2) => line.includes(m2))) return;
+  const head = line.toString("latin1", 0, Math.min(line.length, 400));
+  const match = HEAD2.exec(head);
+  if (!match) return;
+  const [, timestamp, type, payloadType] = match;
+  const at = Date.parse(timestamp);
+  if (!Number.isFinite(at) || type !== "response_item") return;
+  const text = line.toString("utf8");
+  if (payloadType && TOOL_CALLS.has(payloadType)) {
+    const seen = /* @__PURE__ */ new Set();
+    for (const path of text.match(SKILL_PATH) ?? []) {
+      const key = skillKey(path);
+      if (key && !seen.has(key)) {
+        seen.add(key);
+        record2(hits, key, at);
+      }
+    }
+  } else if (payloadType === "message" && text.includes('"role":"user"')) {
+    const path = /<skill>\\n<name>[^<]*<\/name>\\n<path>([^<]+)<\/path>/.exec(text)?.[1];
+    const key = path ? skillKey(path) : null;
+    if (key) record2(hits, key, at);
+  }
+}
+async function scanFrom(path, offset, hits) {
+  const handle = await open3(path, "r");
+  try {
+    let position = offset;
+    let carry = Buffer.alloc(0);
+    const chunk = Buffer.allocUnsafe(CHUNK2);
+    for (; ; ) {
+      const { bytesRead } = await handle.read(chunk, 0, CHUNK2, position);
+      if (bytesRead === 0) break;
+      position += bytesRead;
+      const data = carry.length ? Buffer.concat([carry, chunk.subarray(0, bytesRead)]) : chunk.subarray(0, bytesRead);
+      const end = data.lastIndexOf(NEWLINE2);
+      if (end < 0) {
+        carry = Buffer.from(data);
+        continue;
+      }
+      let start = 0;
+      for (let newline = data.indexOf(NEWLINE2); newline >= 0 && newline <= end; newline = data.indexOf(NEWLINE2, start)) {
+        scanLine(data.subarray(start, newline), hits);
+        start = newline + 1;
+      }
+      carry = Buffer.from(data.subarray(end + 1));
+    }
+    return position - carry.length;
+  } finally {
+    await handle.close();
+  }
+}
+async function* rollouts(dir) {
+  let entries2;
+  try {
+    entries2 = await readdir2(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries2) {
+    const path = join7(dir, entry.name);
+    if (entry.isDirectory()) yield* rollouts(path);
+    else if (entry.isFile() && entry.name.endsWith(".jsonl")) yield path;
+  }
+}
+async function refresh() {
+  if (!cache2) {
+    try {
+      const parsed = JSON.parse(await readFile3(CACHE_FILE(), "utf8"));
+      if (parsed?.version === 2) cache2 = parsed;
+    } catch {
+    }
+    cache2 ??= { version: 2, files: {} };
+  }
+  const since = Date.now() - DAYS * 864e5;
+  const seen = /* @__PURE__ */ new Set();
+  let changed2 = false;
+  for (const root of [join7(codexHome(), "sessions"), join7(codexHome(), "archived_sessions")]) {
+    for await (const path of rollouts(root)) {
+      const info = await stat6(path).catch(() => null);
+      if (!info || info.mtimeMs < since) continue;
+      seen.add(path);
+      let entry = cache2.files[path];
+      if (!entry || info.size < entry.offset) entry = cache2.files[path] = { size: 0, offset: 0, hits: {} };
+      if (info.size === entry.size) continue;
+      entry.offset = await scanFrom(path, entry.offset, entry.hits);
+      entry.size = info.size;
+      changed2 = true;
+    }
+  }
+  for (const path of Object.keys(cache2.files)) {
+    if (!seen.has(path)) {
+      delete cache2.files[path];
+      changed2 = true;
+    }
+  }
+  if (changed2) await writeAtomic(CACHE_FILE(), JSON.stringify(cache2)).catch(() => {
+  });
+  const usage = /* @__PURE__ */ new Map();
+  for (const entry of Object.values(cache2.files)) {
+    for (const [key, hit] of Object.entries(entry.hits)) {
+      if (hit.lastUsed < since) continue;
+      const sum = usage.get(key) ?? { uses: 0, lastUsed: 0 };
+      usage.set(key, { uses: sum.uses + hit.uses, lastUsed: Math.max(sum.lastUsed, hit.lastUsed) });
+    }
+  }
+  return usage;
+}
+var USAGE_DAYS = DAYS;
+function skillUsage() {
+  running ??= refresh().finally(() => {
+    running = null;
+  });
+  return running;
+}
+
 // src/server/choices.ts
 var codex = new AppServer({ name: "codex-context-plugin", title: "Context", version: "0.7.1" });
 var message2 = (error62) => error62 instanceof Error ? error62.message : String(error62);
@@ -40107,8 +40187,8 @@ async function skillChoices(threadId) {
   const current = /* @__PURE__ */ new Map();
   for (const group of listed?.data ?? []) {
     for (const skill of group.skills ?? []) {
-      const key = skill.path ? skillKey(skill.path) : null;
-      if (!key || !skill.path) continue;
+      if (!skill.path) continue;
+      const key = skillLocationKey(skill.path);
       current.set(key, {
         name: skill.name ?? null,
         plugin: skill.pluginId ? skill.pluginId.split("@")[0] : null,
@@ -40119,10 +40199,10 @@ async function skillChoices(threadId) {
     }
   }
   const catalog = [...snapshot2.skills.entries];
-  const inCatalog = new Set(catalog.map((e) => e.path ? skillKey(e.path) : null));
+  const inCatalog = new Set(catalog.map((e) => e.path ? skillLocationKey(e.path) : null));
   for (const [key, skill] of current) {
     if (skill.enabled !== false || inCatalog.has(key)) continue;
-    const base = skill.name ?? key.split("/").pop() ?? key;
+    const base = skill.name ?? basename(dirname4(skill.path));
     const name = skill.plugin && !base.startsWith(`${skill.plugin}:`) ? `${skill.plugin}:${base}` : base;
     const description = skill.description ?? "";
     catalog.push({ name, plugin: skill.plugin, path: skill.path, description, tokens: countTokens(`- ${name}: ${description} (file: ${skill.path})`), units: 0 });
@@ -40133,8 +40213,8 @@ async function skillChoices(threadId) {
   for (const e of catalog) {
     if (!e.path) continue;
     const key = skillKey(e.path);
-    const now = key ? current.get(key) : void 0;
-    const path = key?.startsWith("plugin:") && now ? now.path : e.path;
+    const now = current.get(skillLocationKey(e.path));
+    const path = now?.path ?? e.path;
     if (seen.has(path)) continue;
     seen.add(path);
     const used = key ? usage.get(key) : void 0;
@@ -40146,6 +40226,7 @@ async function skillChoices(threadId) {
       name: e.name,
       plugin: e.plugin,
       path,
+      ...path === e.path ? {} : { catalogPath: e.path },
       description: (now?.path === path ? now.description : null) ?? e.description,
       source: source.label,
       sourceKind: source.kind,

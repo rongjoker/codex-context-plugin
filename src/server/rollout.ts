@@ -11,9 +11,11 @@ import { codexHome } from "./paths.js";
 import type { Block, ContextTurn, ModelUsage, SubagentUsage, TokenBreakdown, TurnModel, TurnUsage } from "../types.js";
 import { addModelTotal, addRequestUsage, RecentActivity, type LoggedItem } from "./activity.js";
 import { countTokens } from "./tokens.js";
+import type { LoadedAgents } from "./agents.js";
+import { skillMessageKind, type HostSkills } from "./skills.js";
 
 export type BlockKey = Exclude<Block["key"], "system">;
-export type Tally = { tokens: number; copies: number };
+export type Tally = { tokens: number; copies: number; skillMessages?: Block["skillMessages"] };
 
 export type Rollout = {
   // Null when the thread has no completed request yet or its first segment is missing.
@@ -22,8 +24,10 @@ export type Rollout = {
   contextWindow: number | null;
   contextUsed: number | null;
   // AGENTS.md text as loaded, without the message wrapper; null when the history is incomplete.
-  agents: { text: string; directory: string | null } | null;
+  agents: LoadedAgents | null;
   skillsCatalog: string | null;
+  skillUpdates: string[];
+  hostSkills?: HostSkills;
   historyMissing: boolean;
   // Context after the latest request (its input plus output), and how much a message adds:
   // the mean growth over the last few completed turns, measured between compactions.
@@ -65,7 +69,7 @@ const AGENTS_HEADER = "# AGENTS.md instructions";
 const REPLACED = "These AGENTS.md instructions replace all previously provided AGENTS.md instructions.\n\n";
 const REMOVED = "The previously provided AGENTS.md instructions no longer apply.";
 
-function agentsFromMessage(part: string): { text: string; directory: string | null } {
+function agentsFromMessage(part: string, recordedAt?: string): LoadedAgents {
   const newline = part.indexOf("\n");
   const header = newline < 0 ? part : part.slice(0, newline);
   const directory = header.startsWith(`${AGENTS_HEADER} for `) ? header.slice(AGENTS_HEADER.length + 5) : null;
@@ -73,7 +77,7 @@ function agentsFromMessage(part: string): { text: string; directory: string | nu
   const close = part.lastIndexOf("\n</INSTRUCTIONS>");
   let text = open >= 0 && close > open ? part.slice(open + 15, close) : "";
   if (text.startsWith(REPLACED)) text = text.slice(REPLACED.length);
-  return { text: text === REMOVED ? "" : text, directory };
+  return { text: text === REMOVED ? "" : text, directory, recordedAt };
 }
 
 // RFC 7386: world_state records after the first full one carry only what changed.
@@ -135,8 +139,10 @@ class Parser {
   private firstSystemTokens: number | null = null;
   private systemTokens = 0;
   private world: World | null = null;
+  private agentsRecordedAt?: string;
   private lastAgents: string | null = null;
   private lastSkills: string | null = null;
+  private skillUpdates: string[] = [];
   private lastTotal: number | null = null;
   private turnBase: number | null = null; // context size the current turn grows from
   private deltas: number[] = [];
@@ -222,7 +228,7 @@ class Parser {
         return;
       }
       case "response_item":
-        return this.item(payload);
+        return this.item(payload, record.timestamp);
       case "event_msg":
         if (payload?.type === "token_count") this.tokenCount(payload.info);
         else if (payload?.type === "task_started") {
@@ -236,7 +242,7 @@ class Parser {
         } else if (payload?.type === "turn_aborted") this.activity.finish("interrupted", payload, record.timestamp);
         return;
       case "world_state":
-        return this.worldState(payload);
+        return this.worldState(payload, record.timestamp);
     }
   }
 
@@ -249,7 +255,7 @@ class Parser {
     this.firstSystemTokens ??= this.systemTokens;
   }
 
-  private add(key: BlockKey, text: string, ledger = this.ledger): void {
+  private add(key: BlockKey, text: string, ledger = this.ledger, timestamp?: string): void {
     const tokens = countTokens(text);
     if (this.collecting) this.startBlocks.set(key, (this.startBlocks.get(key) ?? 0) + tokens);
     const tally = ledger.get(key);
@@ -261,17 +267,30 @@ class Parser {
         tally.request = this.request;
       }
     }
-    if (ledger !== this.ledger) return;
-    if (key === "agents") this.lastAgents = text;
-    else if (key === "skills") this.lastSkills = text;
+    if (key === "skills") {
+      const counts = ledger.get(key)!;
+      const sent = counts.skillMessages ?? { full: 0, firstFullTokens: null, fullTokens: 0, updates: 0, updateTokens: 0 };
+      const kind = skillMessageKind(text);
+      counts.skillMessages = kind === "full" ? {
+        ...sent, full: sent.full + 1, firstFullTokens: sent.firstFullTokens ?? tokens, fullTokens: sent.fullTokens + tokens,
+      } : kind === "update" ? { ...sent, updates: sent.updates + 1, updateTokens: sent.updateTokens + tokens } : sent;
+      if (ledger !== this.ledger) return;
+      if (kind === "full") {
+        this.lastSkills = text;
+        this.skillUpdates = [];
+      } else if (kind === "update") this.skillUpdates.push(text);
+    } else if (ledger === this.ledger && key === "agents") {
+      this.lastAgents = text;
+      this.agentsRecordedAt = timestamp;
+    }
   }
 
-  private parts(message: LoggedItem, first: boolean, ledger = this.ledger): { text: string }[] {
+  private parts(message: LoggedItem, first: boolean, ledger = this.ledger, timestamp?: string): { text: string }[] {
     const userParts: { text: string }[] = [];
     for (const part of Array.isArray(message.content) ? message.content : []) {
       if (typeof part?.text !== "string") continue;
       const key = blockKey(message.role ?? "", part.text);
-      if (key) this.add(key, part.text, ledger);
+      if (key) this.add(key, part.text, ledger, timestamp);
       else {
         if (first) this.userTokens += countTokens(part.text);
         userParts.push({ text: part.text });
@@ -280,13 +299,13 @@ class Parser {
     return userParts;
   }
 
-  private item(payload: LoggedItem | null | undefined): void {
+  private item(payload: LoggedItem | null | undefined, timestamp?: string): void {
     if (payload?.type === "message") {
       if (payload.role === "assistant") {
         this.modelOutput();
         this.activity.message(payload);
       } else if (payload.role === "developer" || payload.role === "user") {
-        const parts = this.parts(payload, this.collecting);
+        const parts = this.parts(payload, this.collecting, this.ledger, timestamp);
         if (payload.role === "user") this.activity.message(payload, parts);
       }
     } else if (typeof payload?.type === "string" && (payload.type === "reasoning" || payload.type.endsWith("_call"))) {
@@ -415,20 +434,21 @@ class Parser {
     this.latest = {
       inputTokens: input,
       systemTokens: this.systemTokens,
-      ledger: new Map([...this.ledger].map(([key, t]) => [key, { tokens: t.tokens, copies: t.copies }])),
+      ledger: new Map([...this.ledger].map(([key, t]) => [key, { ...t }])),
       base: this.compaction,
       compactions: this.compactions,
     };
     this.request++;
   }
 
-  private worldState(payload: any): void {
+  private worldState(payload: any, timestamp?: string): void {
     const state = payload?.state;
     if (!state || typeof state !== "object") return;
     if (payload.full || !this.world) this.world = {};
     for (const key of WORLD_KEYS) {
       if (!(key in state)) continue;
       const value = mergePatch(this.world[key], state[key]);
+      if (key === "agents_md" && typeof state[key]?.text === "string") this.agentsRecordedAt = timestamp;
       if (value === null) delete this.world[key];
       else this.world[key] = value;
     }
@@ -469,7 +489,7 @@ class Parser {
         if (item?.type === "message" && (item.role === "developer" || item.role === "user")) this.parts(item, false, tallies);
       }
     } catch {}
-    base.tallies = new Map([...tallies].map(([key, t]) => [key, { tokens: t.tokens, copies: t.copies }]));
+    base.tallies = tallies;
   }
 
   // One copy of each block survives a compaction; blocks sent after it add to those.
@@ -479,7 +499,16 @@ class Parser {
     for (const source of [base?.tallies, latest.ledger]) {
       for (const [key, t] of source ?? []) {
         const sum = blocks.get(key) ?? { tokens: 0, copies: 0 };
-        blocks.set(key, { tokens: sum.tokens + t.tokens, copies: sum.copies + t.copies });
+        let skillMessages = sum.skillMessages ?? t.skillMessages;
+        if (sum.skillMessages && t.skillMessages) {
+          const a = sum.skillMessages;
+          const b = t.skillMessages;
+          skillMessages = {
+            full: a.full + b.full, firstFullTokens: a.firstFullTokens ?? b.firstFullTokens, fullTokens: a.fullTokens + b.fullTokens,
+            updates: a.updates + b.updates, updateTokens: a.updateTokens + b.updateTokens,
+          };
+        }
+        blocks.set(key, { tokens: sum.tokens + t.tokens, copies: sum.copies + t.copies, skillMessages });
       }
     }
     return blocks;
@@ -489,12 +518,12 @@ class Parser {
     let agents: Rollout["agents"] = null;
     if (this.world) {
       const md = this.world.agents_md;
-      agents = { text: typeof md?.text === "string" ? md.text : "", directory: typeof md?.directory === "string" ? md.directory : null };
-    } else if (this.lastAgents !== null) agents = agentsFromMessage(this.lastAgents);
+      agents = { text: typeof md?.text === "string" ? md.text : "", directory: typeof md?.directory === "string" ? md.directory : null, recordedAt: this.agentsRecordedAt };
+    } else if (this.lastAgents !== null) agents = agentsFromMessage(this.lastAgents, this.agentsRecordedAt);
     else if (this.fromBase) agents = { text: "", directory: null };
 
     let skillsCatalog: string | null = null;
-    const host = this.world?.host_skills;
+    const host: HostSkills | undefined = this.world?.host_skills;
     if (typeof host?.body === "string") skillsCatalog = host.includeInstructions === false ? null : host.body;
     else if (this.lastSkills !== null) {
       skillsCatalog = this.lastSkills.replace(/^<skills_instructions>/, "").replace(/<\/skills_instructions>\s*$/, "");
@@ -514,6 +543,8 @@ class Parser {
       contextUsed: this.contextUsed,
       agents,
       skillsCatalog,
+      skillUpdates: typeof host?.body === "string" ? [] : [...this.skillUpdates],
+      hostSkills: host,
       historyMissing: !this.fromBase,
       recentTurns: activity.turns,
       recentTurnIds: activity.ids,

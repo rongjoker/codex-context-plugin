@@ -294,8 +294,13 @@ function fixList(p: Problem): string {
   if (!choices) return `<div class="fixlist"><div class="sub small">${esc(choicesError ?? "Couldn't load skills.")}</div></div>`;
   const days = choices.days;
   // Duplicates: the same list, every copy of each skill, with its folder to tell them apart.
-  const names = new Set((state?.skills.duplicates ?? []).filter((name) => !name.includes(":")));
-  const copies = choices.entries.filter((c) => names.has(shortName(c))).sort(byUse);
+  const groups = state?.skills.duplicateGroups;
+  const members = groups?.flatMap((group) => group.entries);
+  const names = new Set(state?.skills.duplicates ?? []);
+  const copies = choices.entries.filter((c) => members
+    ? members.some((entry) => entry.name === c.name && entry.path === (c.catalogPath ?? c.path))
+    : names.has(c.name)).sort(byUse);
+  if (!copies.length) return `<div class="sub small">No editable local copies were reported for these skills.</div>`;
   return `<div class="fixlist">${skillTable(copies.map((c) => skillRow(c, days, true)).join(""), "Skill")}</div>`;
 }
 
@@ -569,7 +574,10 @@ function agentsRow(s: ContextSnapshot): string {
 
 function catalogRow(s: ContextSnapshot): string {
   if (!s.skills.entries.length) return "";
-  return row("catalog", "plain", "Skills catalog", `${s.skills.entries.length} skills`, skillsList);
+  const updates = s.now?.blocks.find((b) => b.key === "skills")?.skillMessages?.updateTokens;
+  return row("catalog", "plain", "Skills catalog", `${s.skills.entries.length} skills`, () =>
+    `${updates ? `<div class="sub small">Incremental updates · ${tk(updates)} tokens</div>` : ""}${skillsList()}`,
+  );
 }
 
 function contextSection(s: ContextSnapshot): string {

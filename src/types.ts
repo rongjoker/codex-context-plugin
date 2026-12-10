@@ -68,6 +68,7 @@ export type Block = {
   label: string;
   tokens: number; // one copy
   copies: number;
+  skillMessages?: { full: number; firstFullTokens: number | null; fullTokens: number; updates: number; updateTokens: number };
 };
 
 export type AgentsFile = {
@@ -85,6 +86,7 @@ export type AgentsFile = {
   lines: number;
   // The thread loaded different text than the file holds now (edited after loading).
   changedSinceLoaded: boolean;
+  historicalCutoff?: boolean;
 };
 
 export type SkillEntry = {
@@ -117,6 +119,7 @@ export type SkillChoice = {
   name: string;
   plugin: string | null;
   path: string;
+  catalogPath?: string; // original path when a plugin update moved this skill
   description: string;
   // Where the skill comes from, in words: 'OpenAI plugin "pdf"', "Your skills folder", "Built-in".
   source: string;
@@ -193,6 +196,8 @@ export type ContextSnapshot = {
     units: number;
     budgetUnits: number | null; // skills.max_context_tokens or 2% of the model context window
     duplicates: string[]; // names listed more than once
+    duplicateGroups?: { name: string; entries: Pick<SkillEntry, "name" | "path" | "tokens">[] }[];
+    descriptionsOmitted?: boolean;
   };
 
   problems: Problem[]; // most severe first

@@ -1,7 +1,7 @@
 // Turns what the snapshot measured into issues a user can act on. Each one carries a short
 // tip for its row and, behind the info icon, why it matters and how we know.
 import type { ContextSnapshot, Problem } from "../types.js";
-import { catalogFull } from "./skills.js";
+import { catalogFull, findDuplicateSkills } from "./skills.js";
 
 type Input = Pick<ContextSnapshot, "now" | "contextWindow" | "contextUsed" | "agents" | "skills">;
 type Ranked = Problem & { weight: number };
@@ -38,7 +38,7 @@ function contextFull({ now, contextWindow, contextUsed }: Input): Ranked | null 
 }
 
 function agentsCut({ agents }: Input): Ranked | null {
-  const cut = agents.files.filter((f) => f.status === "truncated" || f.status === "dropped");
+  const cut = agents.files.filter((f) => f.historicalCutoff);
   if (!cut.length) return null;
   const lost = cut.reduce((sum, f) => sum + Math.max(0, f.fileTokens - f.tokens), 0);
   return {
@@ -50,7 +50,7 @@ function agentsCut({ agents }: Input): Ranked | null {
     why: `Project AGENTS.md files share a ${kb(agents.projectBudget)} limit and add up to ${kb(agents.projectBytes)}, so the rest never reaches the model. ${cut
       .map((f) => (f.status === "dropped" ? `${f.display} is skipped.` : `${f.display} is cut off.`))
       .join(" ")}`,
-    evidence: "Codex's project_doc_max_bytes rule (32,768 bytes by default), checked against Codex's source.",
+    evidence: "The logged instructions match the budgeted file text, and the selected files predate the log entry.",
     basis: "measured",
     panel: null,
     weight: lost,
@@ -59,44 +59,40 @@ function agentsCut({ agents }: Input): Ranked | null {
 
 function skillsFull({ skills, now }: Input): Ranked | null {
   if (!catalogFull(skills)) return null;
-  // The block in context also carries the catalog's intro and roots table.
-  const tokens = now?.blocks.find((b) => b.key === "skills")?.tokens ?? skills.tokens;
+  const block = now?.blocks.find((b) => b.key === "skills");
+  const tokens = block?.skillMessages?.full === 1 && !block.skillMessages.updates ? block.tokens : skills.tokens;
   const largest = [...skills.entries].sort((a, b) => b.tokens - a.tokens).slice(0, TOP_SKILLS);
-  const budget = skills.budgetUnits!;
+  const budget = skills.budgetUnits;
   return {
     id: "skills-full",
     severity: "medium",
     title: "Skills catalog full",
     cost: perRequest(tokens),
     tip: "Turn off skills you haven't used lately",
-    why: `${skills.entries.length} skills fill the whole budget (${int(skills.units)} of ${int(budget)}), so Codex shortens every skill description to fit.${
+    why: `Codex omitted descriptions in this ${skills.entries.length}-skill catalog.${budget === null ? "" : ` It reports ${int(skills.units)} of ${int(budget)} budget units.`}${
       largest.length ? ` Largest: ${largest.map((s) => s.name).join(", ")}.` : ""
     }`,
-    evidence: "Budget is 2% of the model's context window, counted the way Codex does: (bytes + 1) / 4 per catalog line.",
+    evidence: "Codex recorded that it omitted skill descriptions for this catalog.",
     basis: "measured",
     panel: "unused-skills",
     weight: tokens,
   };
 }
 
-// A standalone skill that is also installed as a plugin appears as "x" and "x:x".
 function skillsDuplicated({ skills }: Input): Ranked | null {
-  const names = skills.duplicates.filter((name) => !name.includes(":"));
+  const groups = skills.duplicateGroups ?? findDuplicateSkills(skills.entries);
+  const names = groups.map((group) => group.name);
   if (!names.length) return null;
-  const copies = names.map((name) => {
-    const standalone = skills.entries.find((e) => e.name === name);
-    const plugin = skills.entries.find((e) => e.name === `${name}:${name}`);
-    return { name, extra: Math.min(standalone?.tokens ?? 0, plugin?.tokens ?? 0) };
-  });
-  const extra = copies.reduce((sum, c) => sum + c.extra, 0);
+  const extra = groups.reduce((sum, { entries }) => sum + entries.reduce((total, e) => total + e.tokens, 0)
+    - Math.max(...entries.map((e) => e.tokens)), 0);
   return {
     id: "skills-duplicated",
     severity: "low",
-    title: names.length === 1 ? "Duplicate skill" : `${names.length} duplicate skills`,
+    title: names.length === 1 ? "Duplicate skill name" : `${names.length} duplicate skill names`,
     cost: perRequest(extra),
-    tip: "Turn off one copy of each",
-    why: `${list(names)} ${names.length === 1 ? "is" : "are each"} installed twice, on ${names.length === 1 ? "its" : "their"} own and inside a plugin, so the catalog lists ${names.length === 1 ? "it" : "them"} twice.`,
-    evidence: "The catalog lists both “name” and “name:name”. Matched by name, so most likely the same skill.",
+    tip: "Compare the listed copies before turning one off",
+    why: `${list(names)} ${names.length === 1 ? "appears" : "appear"} more than once. The estimate counts the extra catalog text if each group keeps its largest entry.`,
+    evidence: "Matched enabled catalog entries by their full name, including standalone “name” paired with “name:name”.",
     basis: "measured",
     panel: "duplicate-skills",
     weight: extra,
@@ -105,17 +101,20 @@ function skillsDuplicated({ skills }: Input): Ranked | null {
 
 function resent({ now }: Input): Ranked[] {
   return (now?.blocks ?? [])
-    .filter((b) => (b.key === "agents" || b.key === "skills") && b.copies > 1)
+    .filter((b) => b.key === "agents" && b.copies > 1 || b.key === "skills" && (b.skillMessages?.full ?? 0) > 1)
     .map((b) => {
-      const extra = b.tokens * (b.copies - 1);
+      const catalog = b.skillMessages;
+      const copies = catalog?.full ?? b.copies;
+      const extra = catalog ? catalog.fullTokens - (catalog.firstFullTokens ?? 0) : b.tokens * (copies - 1);
       return {
         id: `resent-${b.key}`,
         severity: b.key === "skills" ? ("medium" as const) : ("low" as const),
-        title: `${b.label} sent ${b.copies === 2 ? "twice" : `${b.copies} times`}`,
+        title: `${b.label} sent ${copies === 2 ? "twice" : `${copies} times`}`,
         cost: `+${perRequest(extra)}`,
         tip: "Start a new thread to drop old copies",
-        why: `${b.key === "skills" ? "Your skills changed after this thread started (a plugin was installed or updated, or a skill turned on or off)" : "AGENTS.md changed after this thread started"}, so Codex sent it again. Old copies stay in context until the thread is compacted.`,
-        evidence: `This thread's history holds ${b.copies} copies of it since the last compaction.`,
+        why: `This thread carries ${copies} ${b.key === "skills" ? "full versions of the skills catalog" : "copies of AGENTS.md"}. Earlier copies can stay in context until the thread is compacted.`,
+        evidence: catalog ? "Measured the logged full catalog messages after the first one. Incremental updates are counted separately."
+          : `This thread's history holds ${copies} copies of it since the last compaction.`,
         basis: "measured" as const,
         panel: null,
         weight: extra,

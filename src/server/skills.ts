@@ -3,16 +3,16 @@
 import { join } from "node:path";
 import type { ContextSnapshot, SkillEntry } from "../types.js";
 import type { Settings } from "./config.js";
-import { skillKey } from "./skillusage.js";
 import { countTokens } from "./tokens.js";
 
 const LOCATORS = [" (file: ", " (executor package: ", " (cloud package: ", " (custom resource: "];
 const MAX_CONFIGURED_BUDGET = 10_000;
 const WINDOW_PERCENT = 2;
-const FULL = 0.97;
 
 const approx = (text: string) => Math.ceil(Buffer.byteLength(text) / 4);
 const units = (line: string) => approx(line + "\n");
+// Keep different copies separate even when their folder names match. Ignore only plugin versions.
+export const skillLocationKey = (path: string) => path.replace(/\\/g, "/").replace(/(\/plugins\/cache\/[^/]+\/[^/]+\/)[^/]+(?=\/skills\/)/, "$1");
 
 // Codex charges the skill roots table as the extra cost of the aliased catalog header over
 // the plain one, which opens with this intro.
@@ -30,6 +30,24 @@ function rootsOverhead(lines: string[]): number {
 
 // "- `r0` = `/abs/root`": aliases that file locators start with.
 const ROOT = /^- `(r\d+)` = `(.+)`$/;
+const AVAILABLE = "### Available skills";
+const ADDED = "### Added or updated skills";
+const REMOVED = "### Removed skills";
+
+export type HostSkills = {
+  body?: string;
+  includeInstructions?: boolean;
+  instructionsSent?: boolean;
+  omitDescriptions?: boolean;
+  roots?: Record<string, string>;
+  entries?: Record<string, { shown?: boolean }>;
+  usage?: { tokens?: number };
+};
+
+export function skillMessageKind(text: string): "full" | "update" | null {
+  if (/^## Host skills update\s*$/m.test(text)) return "update";
+  return /^### Available skills:?\s*$/m.test(text) ? "full" : null;
+}
 
 // "- name: description (file: r0/x/SKILL.md)". Names may hold a bare ":" (plugin:skill) and
 // descriptions may hold anything, so cut the locator from the right and the name at the
@@ -58,19 +76,48 @@ export function skillsReport(
   catalog: string | null,
   settings: Settings,
   contextWindow: number | null,
+  updates: readonly string[] = [],
+  host?: HostSkills,
 ): ContextSnapshot["skills"] {
   const lines = catalog?.split("\n") ?? [];
-  const entries: SkillEntry[] = [];
-  const roots = new Map<string, string>();
-  let section = "";
-  for (const line of lines) {
-    if (line.startsWith("#")) section = line;
-    else if (section === "### Skill roots") {
-      const root = ROOT.exec(line);
-      if (root) roots.set(root[1], root[2]);
-    } else if (section === "### Available skills" && line.startsWith("- ")) {
-      entries.push({ ...parseLine(line, roots), tokens: countTokens(line), units: units(line) });
+  let entries: SkillEntry[] = [];
+  const roots = new Map(Object.entries(host?.roots ?? {}));
+  const apply = (message: string[], update: boolean) => {
+    let section = "";
+    for (const line of message) {
+      if (line.startsWith("#")) section = line.trim().replace(/:$/, "");
+      else if (section === "### Skill roots") {
+        const root = ROOT.exec(line);
+        if (root) roots.set(root[1], root[2]);
+      } else if (line.startsWith("- ") && (section === AVAILABLE || (update && (section === ADDED || section === REMOVED)))) {
+        const parsed = parseLine(line, roots);
+        const matching = (entry: SkillEntry) => entry.name === parsed.name
+          && (!parsed.path || !!entry.path && skillLocationKey(entry.path) === skillLocationKey(parsed.path));
+        if (section === REMOVED) {
+          if (parsed.path || entries.filter(matching).length === 1) entries = entries.filter((entry) => !matching(entry));
+        } else {
+          const entry = { ...parsed, tokens: countTokens(line), units: units(line) };
+          const at = update ? entries.findIndex(matching) : -1;
+          if (at >= 0) entries[at] = entry;
+          else entries.push(entry);
+        }
+      }
     }
+  };
+  if (host?.includeInstructions !== false) {
+    apply(lines, false);
+    for (const text of updates) apply(text.split("\n"), true);
+    const shown = new Set<string>();
+    let hasHostPaths = false;
+    for (const [key, entry] of Object.entries(host?.entries ?? {})) {
+      try {
+        const [owner, , path] = JSON.parse(key);
+        if (owner !== "host" || typeof path !== "string") continue;
+        hasHostPaths = true;
+        if (entry?.shown) shown.add(path);
+      } catch { /* Older host registries may use another key format. */ }
+    }
+    if (hasHostPaths) entries = entries.filter((entry) => !entry.path || shown.has(entry.path));
   }
 
   const budgetUnits = settings.skillsMaxTokens
@@ -78,33 +125,36 @@ export function skillsReport(
     : contextWindow
       ? Math.max(1, Math.floor((contextWindow * WINDOW_PERCENT) / 100))
       : null;
-  const totalUnits = rootsOverhead(lines) + entries.reduce((sum, e) => sum + e.units, 0);
+  const totalUnits = host?.includeInstructions === false ? 0
+    : host?.usage?.tokens ?? rootsOverhead(lines) + entries.reduce((sum, e) => sum + e.units, 0);
 
   // A copy turned off since the thread started no longer counts: new threads won't list it.
-  const off = new Set(settings.disabledSkills.map(skillKey));
-  const counts = new Map<string, number>();
-  for (const { name, path } of entries) {
-    if (path && off.has(skillKey(path))) continue;
-    counts.set(name, (counts.get(name) ?? 0) + 1);
-  }
-  const duplicates: string[] = [];
-  for (const [name, n] of counts) {
-    if (n > 1) duplicates.push(name);
-    // A skill folder that is also a plugin shows up both bare and as name:name.
-    const namespaced = `${name}:${name}`;
-    if (!name.includes(":") && counts.has(namespaced)) duplicates.push(name, namespaced);
-  }
+  const off = new Set(settings.disabledSkills.map(skillLocationKey));
+  const duplicateGroups = findDuplicateSkills(entries.filter(({ path }) => !path || !off.has(skillLocationKey(path))));
 
   return {
     entries,
     tokens: entries.reduce((sum, e) => sum + e.tokens, 0),
     units: totalUnits,
     budgetUnits,
-    duplicates: [...new Set(duplicates)],
+    duplicates: [...new Set(duplicateGroups.flatMap((group) => group.entries.map((entry) => entry.name)))],
+    duplicateGroups,
+    descriptionsOmitted: host?.includeInstructions !== false && host?.instructionsSent !== false && host?.omitDescriptions === true,
   };
 }
 
-// Codex shortens descriptions only when the full lines would not fit, and then fills the
-// budget, so a nearly full catalog is a shortened one.
+export function findDuplicateSkills(entries: SkillEntry[]): NonNullable<ContextSnapshot["skills"]["duplicateGroups"]> {
+  const groups = new Map<string, Pick<SkillEntry, "name" | "path" | "tokens">[]>();
+  const names = new Set(entries.map(({ name }) => name));
+  for (const { name, path, tokens } of entries) {
+    const base = name.split(":", 1)[0];
+    const key = name === `${base}:${base}` && names.has(base) ? base : name;
+    const group = groups.get(key) ?? [];
+    group.push({ name, path, tokens });
+    groups.set(key, group);
+  }
+  return [...groups].filter(([, group]) => group.length > 1).map(([name, entries]) => ({ name, entries }));
+}
+
 export const catalogFull = (skills: ContextSnapshot["skills"]) =>
-  skills.budgetUnits != null && skills.units >= skills.budgetUnits * FULL;
+  skills.descriptionsOmitted === true;

@@ -12,10 +12,10 @@ A local Codex sidebar for inspecting context-window usage, session token totals,
 - **Copy /compact.** Copies the native command so you can paste it into the chat and run it. If clipboard access is unavailable, type `/compact` in the chat.
 - **Messages until compaction.** About how many more messages fit before Codex compacts the thread and keeps only a summary.
 - **Issues.** Each one is a row with its cost per request; ⓘ explains why and how it was measured. A colored count next to the title shows when there are any.
-  - The skills catalog fills its budget, so Codex shortens every description.
-  - The catalog or AGENTS.md was sent again mid-thread, so old copies still take space.
-  - Duplicate skills: the same skill installed on its own and inside a plugin.
-  - AGENTS.md cut off by the 32 KB limit, too long, or edited after the thread started.
+  - Codex recorded that it omitted the skill descriptions.
+  - Multiple full catalogs or AGENTS.md messages remain in context. Incremental skill updates are tracked separately.
+  - Duplicate skill names, including standalone copies also listed by a plugin.
+  - AGENTS.md cut off by the project budget, too long, or edited after the thread started. The cutoff warning requires matching historical instructions.
   - The context is close to full.
 - **Every skill.** Its source (your folder, a plugin, built in), tokens and when you last used it, unused first, with a switch to turn it off.
 

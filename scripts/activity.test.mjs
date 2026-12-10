@@ -7,13 +7,16 @@ import * as zlib from "node:zlib";
 import { build } from "esbuild";
 
 const { outputFiles } = await build({
-  entryPoints: ["src/server/rollout.ts"],
+  stdin: {
+    contents: ["rollout", "skills", "agents", "problems"].map((name) => `export * from './src/server/${name}.ts';`).join("\n"),
+    resolveDir: process.cwd(),
+  },
   bundle: true,
   write: false,
   format: "esm",
   platform: "node",
 });
-const { readRollout } = await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString("base64")}`);
+const { readRollout, skillsReport, agentsReport, findProblems, skillLocationKey } = await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString("base64")}`);
 
 const record = (type, payload, timestamp = "2026-01-01T00:00:00Z") => JSON.stringify({ timestamp, type, payload }) + "\n";
 const event = (type, turn_id) => record("event_msg", { type, turn_id });
@@ -38,6 +41,92 @@ async function rollout(t, lines, metadata = {}) {
   await writeFile(path, record("session_meta", { base_instructions: "Instructions", ...metadata }) + lines.join(""));
   return { read: (options) => readRollout(id, path, options), append: (...more) => appendFile(path, more.join("")) };
 }
+
+const issueSettings = {
+  projectRootMarkers: [], projectDocMaxBytes: 1024, fallbackFilenames: [],
+  skillsMaxTokens: 1000, contextWindow: null, autoCompactLimit: null, disabledSkills: [], error: null,
+};
+const noAgents = { files: [], projectRoot: null, projectBytes: 0, projectBudget: 1024, loadedTokens: 0 };
+const catalog = (...lines) => ["### Available skills", ...lines].join("\n");
+const problems = (skills, agents = noAgents, now = null) => findProblems({ skills, agents, now, contextWindow: 10000 });
+
+test("keeps the full skills roster after a delta and charges only full resends as duplicate catalogs", async (t) => {
+  const first = catalog("- keeper: stays (file: /tmp/keeper/SKILL.md)", "- replaced: old (file: /tmp/old/SKILL.md)");
+  const update = "## Host skills update\n### Added or updated skills:\n- replaced: new (file: /tmp/new/SKILL.md)";
+  const hostEntry = (path) => JSON.stringify(["host", "host", path]);
+  const keeper = hostEntry("/tmp/keeper/SKILL.md");
+  const old = hostEntry("/tmp/old/SKILL.md");
+  const next = hostEntry("/tmp/new/SKILL.md");
+  const logged = (body) => message("developer", `<skills_instructions>\n${body}\n</skills_instructions>`);
+  const f = await rollout(t, [
+    logged(first), record("world_state", { full: true, state: { host_skills: {
+      omitDescriptions: false, entries: { [keeper]: { shown: true }, [old]: { shown: true } }, usage: { tokens: 130 },
+    } } }), usage(2000), logged(update), record("world_state", { full: false, state: { host_skills: {
+      entries: { [old]: null, [next]: { shown: true } }, usage: { tokens: 140 },
+    } } }), usage(2100),
+  ]);
+  const read = await f.read();
+  const skills = skillsReport(read.skillsCatalog, issueSettings, 10000, read.skillUpdates, read.hostSkills);
+  assert.deepEqual(skills.entries.map(({ path }) => path), ["/tmp/keeper/SKILL.md", "/tmp/new/SKILL.md"]);
+  assert.equal(skills.units, 140);
+  const asNow = (r) => ({ blocks: [{ ...r.latest.blocks.get("skills"), key: "skills", label: "Skills catalog" }] });
+  const sent = read.latest.blocks.get("skills").skillMessages;
+  assert.equal(sent.full, 1);
+  assert.equal(sent.updates, 1);
+  assert.ok(sent.updateTokens > 0);
+  assert.ok(!problems(skills, noAgents, asNow(read)).some((issue) => issue.id === "resent-skills"));
+
+  await f.append(logged(catalog("- keeper: stays (file: /tmp/keeper/SKILL.md)", "- replaced: new (file: /tmp/new/SKILL.md)")), usage(2600));
+  const later = await f.read();
+  const total = later.latest.blocks.get("skills").skillMessages;
+  const issue = problems(skills, noAgents, asNow(later)).find((p) => p.id === "resent-skills");
+  assert.equal(issue.cost, `+${total.fullTokens - total.firstFullTokens} / request`);
+  assert.equal(total.updateTokens, sent.updateTokens);
+});
+
+test("requires omitted descriptions in the log before warning about a full skill catalog", () => {
+  const contents = catalog(...Array.from({ length: 20 }, (_, i) => (`- skill-${i}: ` + "a useful description ".repeat(12)).slice(0, 195)));
+  const near = skillsReport(contents, issueSettings, 10000);
+  assert.equal(near.units, 980);
+  assert.ok(!problems(near).some((p) => p.id === "skills-full"));
+  assert.ok(!problems(skillsReport(contents, issueSettings, 10000, [], { omitDescriptions: false })).some((p) => p.id === "skills-full"));
+  const shortened = skillsReport(contents, issueSettings, 10000, [], { omitDescriptions: true });
+  assert.ok(problems(shortened).some((p) => p.id === "skills-full"));
+});
+
+test("does not report a historical cutoff from newer or mismatched instructions on disk", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "context-issues-agents-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const file = join(cwd, "AGENTS.md");
+  const text = "An instruction from a project file.\n".repeat(100);
+  await writeFile(file, text);
+  const old = await agentsReport(cwd, { directory: cwd, text: "A short instruction already loaded.", recordedAt: "2020-01-01T00:00:00Z" }, issueSettings);
+  const empty = skillsReport(null, issueSettings, 10000);
+  assert.ok(!problems(empty, old.agents).some((p) => p.id === "agents-cut"));
+  assert.ok(old.notes.some((note) => note.includes("does not confirm a cutoff")));
+  const corroborated = await agentsReport(cwd, { directory: cwd, text: text.slice(0, 1024), recordedAt: new Date(Date.now() + 10).toISOString() }, issueSettings);
+  assert.equal(corroborated.agents.projectBytes, text.length);
+  assert.ok(problems(empty, corroborated.agents).some((p) => p.id === "agents-cut"));
+});
+
+test("uses the same enabled duplicate groups for full names and estimated extra tokens", () => {
+  const contents = catalog(
+    "- same: standalone (file: /tmp/one/same/SKILL.md)",
+    "- same: another standalone (file: /tmp/two/same/SKILL.md)",
+    "- plugin:leaf: first qualified (file: /tmp/plugin/first/SKILL.md)",
+    "- plugin:leaf: second qualified (file: /tmp/plugin/second/SKILL.md)",
+    "- other:same: unrelated namespace (file: /tmp/other/SKILL.md)",
+  );
+  const s = skillsReport(contents, issueSettings, 10000);
+  assert.deepEqual(s.duplicateGroups.map(({ name, entries }) => [name, entries.length]), [["same", 2], ["plugin:leaf", 2]]);
+  const extra = s.duplicateGroups.reduce((sum, { entries }) => sum + Math.min(...entries.map((e) => e.tokens)), 0);
+  assert.equal(problems(s).find((p) => p.id === "skills-duplicated").cost, `${extra} / request`);
+  const disabled = skillsReport(contents, { ...issueSettings, disabledSkills: ["/tmp/one/same/SKILL.md"] }, 10000);
+  assert.deepEqual(disabled.duplicateGroups.map(({ name }) => name), ["plugin:leaf"]);
+  const plugin = (marketplace, version) => `/tmp/plugins/cache/${marketplace}/plugin/${version}/skills/leaf/SKILL.md`;
+  assert.equal(skillLocationKey(plugin("first", "1.0")), skillLocationKey(plugin("first", "1.1")));
+  assert.notEqual(skillLocationKey(plugin("first", "1.0")), skillLocationKey(plugin("second", "1.0")));
+});
 
 test("attributes a subagent's requests to their recorded parent turns across follow-ups", async (t) => {
   const f = await rollout(t, [

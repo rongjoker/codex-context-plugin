@@ -55,9 +55,9 @@ function blocks(systemTokens: number, parts: Map<BlockKey, Tally>): Block[] {
   const all = new Map<Block["key"], Tally>(parts);
   if (systemTokens) all.set("system", { tokens: systemTokens, copies: 1 });
   return ORDER.filter((key) => all.has(key)).map((key) => {
-    const { tokens, copies } = all.get(key)!;
+    const { tokens, copies, skillMessages } = all.get(key)!;
     // Copies can differ slightly (a re-sent AGENTS.md carries a notice); report the mean.
-    return { key, label: LABELS[key], tokens: Math.round(tokens / copies), copies };
+    return { key, label: LABELS[key], tokens: Math.round(tokens / copies), copies, ...(skillMessages ? { skillMessages } : {}) };
   });
 }
 
@@ -196,7 +196,7 @@ export async function contextSnapshot(view: View, threadId: string | undefined, 
   ]);
   const window = settings.contextWindow ?? limits?.contextWindow ?? null;
   const compaction = compactionOf(rollout, settings.autoCompactLimit ?? limits?.autoCompact ?? null, window);
-  const skills = skillsReport(rollout?.skillsCatalog ?? null, settings, window);
+  const skills = skillsReport(rollout?.skillsCatalog ?? null, settings, window, rollout?.skillUpdates, rollout?.hostSkills);
   const contextWindow = rollout?.contextWindow ?? null;
   const recordedUsed = rollout?.contextUsed ?? null;
   const contextUsed = recordedUsed !== null && contextWindow !== null && contextWindow > 0

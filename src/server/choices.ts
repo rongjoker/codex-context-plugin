@@ -1,13 +1,14 @@
 // The skills in a thread's catalog with how often each was used lately and whether it is
 // on, plus switching one on or off through Codex's own API (skills/config/write).
 import { readFile, stat } from "node:fs/promises";
-import { extname, join, sep } from "node:path";
+import { basename, dirname, extname, join, sep } from "node:path";
 import { AppServer } from "./appserver.js";
 import { codexHome } from "./paths.js";
 import type { SkillChoice, SkillChoices } from "../types.js";
 import { contextSnapshot } from "./snapshot.js";
 import { countTokens } from "./tokens.js";
 import { skillKey, skillUsage, USAGE_DAYS } from "./skillusage.js";
+import { skillLocationKey } from "./skills.js";
 
 declare const __VERSION__: string;
 
@@ -88,8 +89,8 @@ export async function skillChoices(threadId: string | undefined): Promise<SkillC
   const current = new Map<string, { name: string | null; plugin: string | null; path: string; enabled: boolean | null; description: string | null }>();
   for (const group of listed?.data ?? []) {
     for (const skill of group.skills ?? []) {
-      const key = skill.path ? skillKey(skill.path) : null;
-      if (!key || !skill.path) continue;
+      if (!skill.path) continue;
+      const key = skillLocationKey(skill.path);
       current.set(key, {
         name: skill.name ?? null,
         plugin: skill.pluginId ? skill.pluginId.split("@")[0] : null,
@@ -102,10 +103,10 @@ export async function skillChoices(threadId: string | undefined): Promise<SkillC
   // Skills turned off before this thread started aren't in its catalog; list them too so
   // they can be turned back on. Their cost is estimated from the line they'd add.
   const catalog = [...snapshot.skills.entries];
-  const inCatalog = new Set(catalog.map((e) => (e.path ? skillKey(e.path) : null)));
+  const inCatalog = new Set(catalog.map((e) => (e.path ? skillLocationKey(e.path) : null)));
   for (const [key, skill] of current) {
     if (skill.enabled !== false || inCatalog.has(key)) continue;
-    const base = skill.name ?? key.split("/").pop() ?? key;
+    const base = skill.name ?? basename(dirname(skill.path));
     const name = skill.plugin && !base.startsWith(`${skill.plugin}:`) ? `${skill.plugin}:${base}` : base;
     const description = skill.description ?? "";
     catalog.push({ name, plugin: skill.plugin, path: skill.path, description, tokens: countTokens(`- ${name}: ${description} (file: ${skill.path})`), units: 0 });
@@ -117,8 +118,8 @@ export async function skillChoices(threadId: string | undefined): Promise<SkillC
     if (!e.path) continue;
     const key = skillKey(e.path);
     // Only plugin skills move between versioned folders; others keep the catalog's path.
-    const now = key ? current.get(key) : undefined;
-    const path = key?.startsWith("plugin:") && now ? now.path : e.path;
+    const now = current.get(skillLocationKey(e.path));
+    const path = now?.path ?? e.path;
     if (seen.has(path)) continue;
     seen.add(path);
     const used = key ? usage.get(key) : undefined;
@@ -130,6 +131,7 @@ export async function skillChoices(threadId: string | undefined): Promise<SkillC
       name: e.name,
       plugin: e.plugin,
       path,
+      ...(path === e.path ? {} : { catalogPath: e.path }),
       description: (now?.path === path ? now.description : null) ?? e.description,
       source: source.label,
       sourceKind: source.kind,

@@ -102,6 +102,7 @@ function agentsCut(kind: "truncated" | "dropped") {
     path: `${ROOT}/apps/desktop/AGENTS.md`,
     display: "apps/desktop/AGENTS.md",
     status: kind,
+    historicalCutoff: true,
     tokens: kind === "truncated" ? 880 : 0,
     fileTokens: 3050,
     bytes: 12_650,
@@ -119,6 +120,7 @@ function agentsCut(kind: "truncated" | "dropped") {
 function skillsAt(units: number) {
   const s = healthy();
   s.skills.units = units;
+  s.skills.descriptionsOmitted = true;
   s.skills.tokens = Math.round(units * 0.98);
   block(s, "skills").tokens = s.skills.tokens;
   return s;
@@ -126,7 +128,9 @@ function skillsAt(units: number) {
 
 function resent(key: "skills" | "agents", copies: number) {
   const s = healthy();
-  block(s, key).copies = copies;
+  const entry = block(s, key);
+  entry.copies = copies;
+  if (key === "skills") entry.skillMessages = { full: copies, firstFullTokens: entry.tokens, fullTokens: entry.tokens * copies, updates: 0, updateTokens: 0 };
   return setInput(s, 61_000);
 }
 
@@ -187,6 +191,8 @@ function everything() {
   s.skills.units = 5440;
   s.skills.tokens = 5320;
   block(s, "skills").tokens = 5320;
+  block(s, "skills").skillMessages = { full: 3, firstFullTokens: 5320, fullTokens: 15960, updates: 0, updateTokens: 0 };
+  s.skills.descriptionsOmitted = true;
   const dup = duplicates(3).skills;
   s.skills.entries = dup.entries;
   s.skills.duplicates = dup.duplicates;
@@ -271,7 +277,7 @@ add({ key: "ctx-78", group: CARDS, caption: "Context 78% full", note: "Warns fro
 add({ key: "ctx-93", group: CARDS, caption: "Context 93% full", note: "Codex compacts at about 245K (95% here), so this issue never goes higher.", snapshot: only(contextAt(0.93)) });
 add({ key: "cut-trunc", group: CARDS, caption: "AGENTS.md cut off: file truncated", snapshot: only(agentsCut("truncated").s, "agents-cut") });
 add({ key: "cut-drop", group: CARDS, caption: "AGENTS.md cut off: file skipped", snapshot: only(agentsCut("dropped").s, "agents-cut") });
-add({ key: "skills-100", group: CARDS, caption: "Skills catalog full", note: "Shows from 97% of the budget.", snapshot: only(skillsAt(5440)) });
+add({ key: "skills-100", group: CARDS, caption: "Skills catalog full", note: "Codex reported that it omitted descriptions.", snapshot: only(skillsAt(5440)) });
 add({ key: "resent-skills-2", group: CARDS, caption: "Skills catalog sent twice", snapshot: only(resent("skills", 2)) });
 add({ key: "resent-skills-3", group: CARDS, caption: "Skills catalog sent 3 times", snapshot: only(resent("skills", 3)) });
 add({ key: "resent-agents", group: CARDS, caption: "AGENTS.md sent twice", snapshot: only(resent("agents", 2)) });
