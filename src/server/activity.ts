@@ -21,7 +21,7 @@ type TurnEvent = {
   duration_ms?: number;
 };
 
-type RecordedTurn = ContextTurn & { id?: string; rootId?: string; settings?: TurnModel };
+type RecordedTurn = ContextTurn & { id?: string; rootId?: string; settings?: TurnModel; lastModel?: string };
 
 const LARGEST_ITEMS = 5;
 const PENDING_CALLS = 128;
@@ -159,8 +159,17 @@ export class RecentActivity {
     return this.active?.rootId === this.active?.id ? undefined : this.active?.rootId;
   }
 
+  get subagentTurn(): { status: ContextTurn["status"]; model: string | null } | null {
+    const turn = this.active ?? this.finished.at(-1);
+    // A fork can still contain only its parent's turns.
+    if (!turn?.id || !turn.rootId || turn.id === turn.rootId) return null;
+    return { status: turn.status, model: turn.lastModel ?? turn.settings?.model ?? null };
+  }
+
   addUsage(settings: TurnModel, tokens: number, breakdown?: TokenBreakdown): void {
     if (!this.active) this.start();
+    // The usage list groups models, so its last row need not be the latest request.
+    if (settings.model) this.active!.lastModel = settings.model;
     const usage = this.active!.usage ??= { models: [], incomplete: false };
     addRequestUsage(usage.models, settings, tokens, breakdown);
     if (!settings.model || !breakdown) usage.incomplete = true;
@@ -249,7 +258,7 @@ export class RecentActivity {
     const turns = this.finished.slice(Math.max(0, this.finished.length - (limit - reserved))).reverse();
     if (this.active) turns.unshift(this.active);
     return {
-      turns: turns.map(({ prompt, id, rootId, settings, ...turn }) => ({
+      turns: turns.map(({ prompt, id, rootId, settings, lastModel, ...turn }) => ({
         ...turn,
         largest: [...turn.largest],
         ...(turn.models ? { models: [...turn.models] } : {}),

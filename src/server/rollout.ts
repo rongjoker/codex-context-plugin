@@ -38,6 +38,7 @@ export type Rollout = {
   turnCount: number;
   modelUsage: ModelUsage;
   subagentUsage: Map<string, SubagentUsage>;
+  subagentTurn: RecentActivity["subagentTurn"];
 };
 
 const GROWTH_TURNS = 5;
@@ -548,6 +549,7 @@ class Parser {
       historyMissing: !this.fromBase,
       recentTurns: activity.turns,
       recentTurnIds: activity.ids,
+      subagentTurn: this.activity.subagentTurn,
       turnCount: activity.count,
       modelUsage: {
         models: [...this.tokensByModel.values()],

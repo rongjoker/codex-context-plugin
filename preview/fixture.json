@@ -25,6 +25,11 @@
     ],
     "incomplete": false
    },
+   "subagents": [
+    { "name": "audit_onboarding", "model": "gpt-6.2-astra", "status": "in-progress" },
+    { "name": "Reviewer", "model": "gpt-6.1-terra", "status": "finished" },
+    { "name": "check_accessibility", "model": "gpt-6.2-sol", "status": "finished" }
+   ],
    "turnCount": 7,
    "recentTurns": [
     {

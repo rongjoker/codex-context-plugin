@@ -2,7 +2,7 @@
 // disk, the skills catalog and the problems that follow from them.
 import { stat } from "node:fs/promises";
 import { query } from "./codexdb.js";
-import type { Block, ContextSnapshot, ModelUsage, SubagentUsage, View } from "../types.js";
+import type { Block, ContextSnapshot, ModelUsage, SubagentSummary, SubagentUsage, View } from "../types.js";
 import { agentsReport } from "./agents.js";
 import { modelLimits, readSettings } from "./config.js";
 import { readRollout, readableRolloutPath, type BlockKey, type Rollout, type Tally } from "./rollout.js";
@@ -109,12 +109,34 @@ function compactionOf(rollout: Rollout | null, configured: number | null, window
   return { limit, current, perMessage, samples: rollout?.growth?.samples ?? 0, messagesLeft };
 }
 
+type Descendant = Pick<Row, "id" | "rollout_path" | "model"> & {
+  direct: number;
+  open: number;
+  name: string | null;
+  title: string | null;
+  agent_path: string | null;
+  agent_nickname: string | null;
+};
+
+function subagentSummary(child: Descendant, rollout?: Rollout): SubagentSummary {
+  const turn = rollout?.subagentTurn;
+  const stale = turn?.status === "in-progress" && (!child.open || rollout?.historyMissing);
+  return {
+    name: child.name?.trim() || child.title?.trim() || child.agent_path?.split("/").at(-1)?.trim()
+      || child.agent_nickname?.trim() || `Agent ${child.id.slice(-8)}`,
+    model: turn?.model?.trim() || child.model?.trim() || null,
+    status: stale ? "unknown" : turn?.status ?? "unknown",
+  };
+}
+
 async function sessionUsage(threadId: string, main: Rollout | null): Promise<{
   modelUsage: ModelUsage;
   subagentsByTurn: Map<string, SubagentUsage[]>;
+  subagents: SubagentSummary[] | null;
 }> {
   const totals = new Map<string | null, ModelUsage["models"][number]>();
   const subagentsByTurn = new Map<string, SubagentUsage[]>();
+  let subagents: SubagentSummary[] | null = null;
   const visibleTurns = new Set(main?.recentTurnIds);
   let incomplete = !main;
   const add = (usage: ModelUsage) => {
@@ -123,19 +145,34 @@ async function sessionUsage(threadId: string, main: Rollout | null): Promise<{
   };
   if (main) add(main.modelUsage);
   try {
-    const children = await query<Pick<Row, "id" | "rollout_path">>(`
+    // Count each direct child once, but retain all descendants for token accounting.
+    // A thread's default title may be copied from the parent or from the prompt.
+    const children = await query<Descendant>(`
       with recursive descendants(id) as (
         select child_thread_id from thread_spawn_edges where parent_thread_id = ?
         union
         select edge.child_thread_id from thread_spawn_edges edge join descendants d on edge.parent_thread_id = d.id
       )
-      select d.id, t.rollout_path from descendants d left join threads t on t.id = d.id where d.id != ?
+      select d.id, t.rollout_path, t.model, t.agent_path, t.agent_nickname,
+        e.parent_thread_id = root.id as direct, e.status = 'open' and t.archived = 0 as open,
+        nullif(t.name, root.name) as name,
+        case when trim(t.title) not in (coalesce(root.name, ''), coalesce(root.title, ''), coalesce(t.preview, ''))
+          and instr(trim(coalesce(t.first_user_message, '')), trim(t.title)) != 1 then t.title end as title
+      from descendants d
+      join thread_spawn_edges e on e.child_thread_id = d.id
+      join threads root on root.id = ?
+      left join threads t on t.id = d.id
+      where d.id != root.id
+      order by t.created_at_ms desc, d.id desc
     `, threadId, threadId);
     const readings = await Promise.allSettled(children.map(async ({ id, rollout_path }) => {
       if (!rollout_path) throw new Error("Subagent history is unavailable");
       return readRollout(id, rollout_path, { turnLimit: 1 });
     }));
-    for (const reading of readings) {
+    subagents = [];
+    for (const [index, reading] of readings.entries()) {
+      const child = children[index];
+      if (child.direct) subagents.push(subagentSummary(child, reading.status === "fulfilled" ? reading.value : undefined));
       if (reading.status === "rejected") {
         incomplete = true;
         continue;
@@ -148,7 +185,9 @@ async function sessionUsage(threadId: string, main: Rollout | null): Promise<{
         subagentsByTurn.set(turnId, agents);
       }
     }
+    subagents.sort((a, b) => Number(b.status === "in-progress") - Number(a.status === "in-progress"));
   } catch {
+    subagents = null;
     incomplete = true;
   }
   return {
@@ -157,6 +196,7 @@ async function sessionUsage(threadId: string, main: Rollout | null): Promise<{
       incomplete,
     },
     subagentsByTurn,
+    subagents,
   };
 }
 
@@ -221,7 +261,7 @@ export async function contextSnapshot(view: View, threadId: string | undefined, 
       return subagents ? { ...turn, subagents } : turn;
     }) ?? [],
     turnCount: rollout?.turnCount ?? 0,
-    ...(usage ? { modelUsage: usage.modelUsage } : {}),
+    ...(usage ? { modelUsage: usage.modelUsage, subagents: usage.subagents } : {}),
     compaction,
     problems: findProblems({ now, contextWindow, contextUsed, agents: agents.agents, skills }),
     notes: agents.notes,

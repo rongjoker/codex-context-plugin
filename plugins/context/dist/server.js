@@ -38584,8 +38584,14 @@ var RecentActivity = class {
   get ancestorTurnId() {
     return this.active?.rootId === this.active?.id ? void 0 : this.active?.rootId;
   }
+  get subagentTurn() {
+    const turn = this.active ?? this.finished.at(-1);
+    if (!turn?.id || !turn.rootId || turn.id === turn.rootId) return null;
+    return { status: turn.status, model: turn.lastModel ?? turn.settings?.model ?? null };
+  }
   addUsage(settings, tokens, breakdown) {
     if (!this.active) this.start();
+    if (settings.model) this.active.lastModel = settings.model;
     const usage = this.active.usage ??= { models: [], incomplete: false };
     addRequestUsage(usage.models, settings, tokens, breakdown);
     if (!settings.model || !breakdown) usage.incomplete = true;
@@ -38665,7 +38671,7 @@ var RecentActivity = class {
     const turns = this.finished.slice(Math.max(0, this.finished.length - (limit - reserved))).reverse();
     if (this.active) turns.unshift(this.active);
     return {
-      turns: turns.map(({ prompt, id, rootId, settings, ...turn }) => ({
+      turns: turns.map(({ prompt, id, rootId, settings, lastModel, ...turn }) => ({
         ...turn,
         largest: [...turn.largest],
         ...turn.models ? { models: [...turn.models] } : {},
@@ -39260,6 +39266,7 @@ var Parser = class {
       historyMissing: !this.fromBase,
       recentTurns: activity.turns,
       recentTurnIds: activity.ids,
+      subagentTurn: this.activity.subagentTurn,
       turnCount: activity.count,
       modelUsage: {
         models: [...this.tokensByModel.values()],
@@ -39702,9 +39709,19 @@ function compactionOf(rollout, configured, window2) {
   }
   return { limit, current, perMessage, samples: rollout?.growth?.samples ?? 0, messagesLeft };
 }
+function subagentSummary(child, rollout) {
+  const turn = rollout?.subagentTurn;
+  const stale = turn?.status === "in-progress" && (!child.open || rollout?.historyMissing);
+  return {
+    name: child.name?.trim() || child.title?.trim() || child.agent_path?.split("/").at(-1)?.trim() || child.agent_nickname?.trim() || `Agent ${child.id.slice(-8)}`,
+    model: turn?.model?.trim() || child.model?.trim() || null,
+    status: stale ? "unknown" : turn?.status ?? "unknown"
+  };
+}
 async function sessionUsage(threadId, main) {
   const totals = /* @__PURE__ */ new Map();
   const subagentsByTurn = /* @__PURE__ */ new Map();
+  let subagents = null;
   const visibleTurns = new Set(main?.recentTurnIds);
   let incomplete = !main;
   const add = (usage) => {
@@ -39719,13 +39736,26 @@ async function sessionUsage(threadId, main) {
         union
         select edge.child_thread_id from thread_spawn_edges edge join descendants d on edge.parent_thread_id = d.id
       )
-      select d.id, t.rollout_path from descendants d left join threads t on t.id = d.id where d.id != ?
+      select d.id, t.rollout_path, t.model, t.agent_path, t.agent_nickname,
+        e.parent_thread_id = root.id as direct, e.status = 'open' and t.archived = 0 as open,
+        nullif(t.name, root.name) as name,
+        case when trim(t.title) not in (coalesce(root.name, ''), coalesce(root.title, ''), coalesce(t.preview, ''))
+          and instr(trim(coalesce(t.first_user_message, '')), trim(t.title)) != 1 then t.title end as title
+      from descendants d
+      join thread_spawn_edges e on e.child_thread_id = d.id
+      join threads root on root.id = ?
+      left join threads t on t.id = d.id
+      where d.id != root.id
+      order by t.created_at_ms desc, d.id desc
     `, threadId, threadId);
     const readings = await Promise.allSettled(children.map(async ({ id, rollout_path }) => {
       if (!rollout_path) throw new Error("Subagent history is unavailable");
       return readRollout(id, rollout_path, { turnLimit: 1 });
     }));
-    for (const reading of readings) {
+    subagents = [];
+    for (const [index, reading] of readings.entries()) {
+      const child = children[index];
+      if (child.direct) subagents.push(subagentSummary(child, reading.status === "fulfilled" ? reading.value : void 0));
       if (reading.status === "rejected") {
         incomplete = true;
         continue;
@@ -39738,7 +39768,9 @@ async function sessionUsage(threadId, main) {
         subagentsByTurn.set(turnId, agents);
       }
     }
+    subagents.sort((a, b) => Number(b.status === "in-progress") - Number(a.status === "in-progress"));
   } catch {
+    subagents = null;
     incomplete = true;
   }
   return {
@@ -39746,7 +39778,8 @@ async function sessionUsage(threadId, main) {
       models: [...totals.values()].sort((a, b) => b.tokens - a.tokens),
       incomplete
     },
-    subagentsByTurn
+    subagentsByTurn,
+    subagents
   };
 }
 async function contextSnapshot(view, threadId, since, turnLimit) {
@@ -39801,7 +39834,7 @@ async function contextSnapshot(view, threadId, since, turnLimit) {
       return subagents ? { ...turn, subagents } : turn;
     }) ?? [],
     turnCount: rollout?.turnCount ?? 0,
-    ...usage ? { modelUsage: usage.modelUsage } : {},
+    ...usage ? { modelUsage: usage.modelUsage, subagents: usage.subagents } : {},
     compaction,
     problems: findProblems({ now, contextWindow, contextUsed, agents: agents.agents, skills }),
     notes: agents.notes,
@@ -39817,7 +39850,11 @@ var MAX_WAIT_MS = 4e4;
 var SETTLE_MS = 400;
 var TAIL_BYTES = 64 * 1024;
 var NEW_THREAD_CHECK_MS = 2e3;
-var TURN_MARKERS = ["task_started", "token_count", "task_complete", "turn_aborted"].map((type) => Buffer.from(`"type":"${type}"`));
+var TURN_MARKERS = [
+  ...["task_started", "token_count", "task_complete", "turn_aborted", "inter_agent_communication_metadata"].map((type) => `"type":"${type}"`),
+  '"name":"spawn_agent"',
+  '"name":"followup_task"'
+].map((marker) => Buffer.from(marker));
 async function rolloutPath(threadId) {
   const [row] = await query("select rollout_path from threads where id = ?", threadId);
   return row?.rollout_path ? readableRolloutPath(row.rollout_path) : null;

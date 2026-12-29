@@ -8,15 +8,18 @@ import { build } from "esbuild";
 
 const { outputFiles } = await build({
   stdin: {
-    contents: ["rollout", "skills", "agents", "problems"].map((name) => `export * from './src/server/${name}.ts';`).join("\n"),
+    contents: ["rollout", "skills", "agents", "problems", "snapshot", "wait"].map((name) => `export * from './src/server/${name}.ts';`).join("\n"),
     resolveDir: process.cwd(),
   },
   bundle: true,
   write: false,
   format: "esm",
   platform: "node",
+  // loadTokenizer resolves its optional bundle relative to a file, which a data URL cannot do.
+  define: { "import.meta.url": JSON.stringify(import.meta.url) },
 });
-const { readRollout, skillsReport, agentsReport, findProblems, skillLocationKey } = await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString("base64")}`);
+const { readRollout, skillsReport, agentsReport, findProblems, skillLocationKey, contextSnapshot, waitForChange } =
+  await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString("base64")}`);
 
 const record = (type, payload, timestamp = "2026-01-01T00:00:00Z") => JSON.stringify({ timestamp, type, payload }) + "\n";
 const event = (type, turn_id) => record("event_msg", { type, turn_id });
@@ -155,6 +158,63 @@ test("attributes a subagent's requests to their recorded parent turns across fol
   ]);
   await f.append(counted(280, 48, 2));
   assert.equal((await f.read()).subagentUsage.get("parent-active").models[0].tokens, 50);
+});
+
+const sqlite = process.getBuiltinModule("node:sqlite");
+test("lists direct subagents across pages and refreshes their status independently of the parent", { skip: !sqlite }, async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "context-panel-"));
+  const previous = process.env.CODEX_HOME;
+  const db = new sqlite.DatabaseSync(join(home, "state_5.sqlite"));
+  t.after(async () => {
+    if (previous === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previous;
+    db.close();
+    await rm(home, { recursive: true, force: true });
+  });
+  process.env.CODEX_HOME = home;
+  db.exec(`create table threads (id text primary key, name, title, preview, first_user_message, cwd, model,
+    rollout_path, agent_path, agent_nickname, created_at_ms, archived default 0)`);
+  const add = async (id, parent, lines, agentPath = null, nickname = null, model = null) => {
+    const path = lines && join(home, id + ".jsonl");
+    if (path) await writeFile(path, record("session_meta", { id, agent_nickname: nickname }) + lines.join(""));
+    db.prepare(`insert into threads (id, rollout_path, agent_path, agent_nickname, model, created_at_ms)
+      values (?, ?, ?, ?, ?, (select count(*) from threads))`).run(id, path, agentPath, nickname, model);
+    if (parent) db.prepare("insert into thread_spawn_edges values (?, ?, 'open')").run(parent, id);
+    return path;
+  };
+  const root = await add("root", null, [event("task_started", "old"), event("task_complete", "old"), event("task_started", "new")]);
+  const panel = (limit = 1) => contextSnapshot("panel", "root", undefined, limit);
+  assert.equal((await panel()).subagents, null);
+  db.exec("create table thread_spawn_edges (parent_thread_id, child_thread_id text primary key, status)");
+  assert.deepEqual((await panel()).subagents, []);
+
+  // A fork can initially contain only the parent's in-progress turn.
+  const active = await add("a", "root", [event("task_started", "old")], "/root/review", "Newton", "old-model");
+  assert.equal((await panel()).subagents[0].status, "unknown");
+  await appendFile(active, event("turn_aborted", "old") + timed("task_started", "a1", { root_turn_id: "old" })
+    + turnContext("a1", "sol", "high") + counted(70, 60, 10));
+  await add("b", "root", [timed("task_started", "b1", { root_turn_id: "old" }), event("turn_aborted", "b1")], null, "Euler", "astra");
+  await add("c", "root", null, "/root/missing");
+  await add("nested", "a", [timed("task_started", "n1", { root_turn_id: "old" }), turnContext("n1", "sol", "high"), counted(30, 25, 5)]);
+  db.exec(`update threads set title = 'private prompt', first_user_message = 'private prompt' where id = 'a';
+    update threads set title = 'Check logs' where id = 'c'`);
+  const snapshot = await panel();
+  assert.deepEqual(snapshot.subagents, [
+    { name: "review", status: "in-progress", model: "sol" },
+    { name: "Check logs", status: "unknown", model: null },
+    { name: "Euler", status: "interrupted", model: "astra" },
+  ]);
+  assert.equal(snapshot.modelUsage.models[0].tokens, 100);
+  assert.equal(snapshot.recentTurns[0].subagents, undefined);
+  const expanded = await panel(2);
+  assert.deepEqual(expanded.subagents, snapshot.subagents);
+  assert.ok(expanded.recentTurns[1].subagents.some((agent) => agent.name === "Newton"));
+  assert.equal((await contextSnapshot("inline", "root")).subagents, undefined);
+  await appendFile(active, event("task_complete", "a1"));
+  assert.equal((await panel()).subagents.find((agent) => agent.name === "review").status, "finished");
+  // The parent can receive an agent's response without recording a token update.
+  await appendFile(root, record("inter_agent_communication_metadata", {}));
+  assert.deepEqual(await waitForChange("root", undefined, snapshot.thread.rolloutBytes), { changed: true });
 });
 
 test("counts detailed request tokens once and groups routed models within a turn", async (t) => {

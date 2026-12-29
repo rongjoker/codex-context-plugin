@@ -29,6 +29,12 @@ export type TurnUsage = {
 
 export type SubagentUsage = TurnUsage & { name: string | null };
 
+export type SubagentSummary = {
+  name: string;
+  model: string | null;
+  status: ContextTurn["status"] | "unknown";
+};
+
 export type ModelUsage = {
   models: { model: string | null; tokens: number; nonCachedTokens: number | null }[];
   incomplete: boolean;
@@ -205,6 +211,7 @@ export type ContextSnapshot = {
   recentTurns?: ContextTurn[];
   turnCount?: number;
   modelUsage?: ModelUsage;
+  subagents?: SubagentSummary[] | null; // Panel only. Null if the thread relationships could not be read.
   notes: string[]; // lesser observations that need no action
   errors: string[];
   generatedAt: number;

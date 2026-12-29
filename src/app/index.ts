@@ -20,6 +20,7 @@ let loading = false;
 let pendingRefresh: Promise<boolean> | null = null;
 let turnLimit = TURN_HISTORY_PAGE_SIZE;
 let historyCollapsed = false;
+let subagentsCollapsed = false;
 let loadingEarlier = false;
 let earlierError = false;
 let compactCopy: "copied" | "unavailable" | null = null;
@@ -462,6 +463,33 @@ function modelUsageSection(s: ContextSnapshot): string {
   </section>`;
 }
 
+function subagentsSection(s: ContextSnapshot): string {
+  const agents = s.subagents;
+  if (agents === undefined) return ""; // Older servers omit this section.
+  if (agents === null) return '<section class="block row"><span class="label">Sub-agents</span><span class="sub small">Unavailable</span></section>';
+  const heading = `Sub-agents (${int(agents.length)})`;
+  if (!agents.length) return `<section class="block label">${heading}</section>`;
+
+  const running = agents.filter((a) => a.status === "in-progress").length;
+  const unknown = agents.filter((a) => a.status === "unknown" || a.status === "incomplete").length;
+  const summary = `${int(running)} running${unknown ? ` · ${int(unknown)} unknown` : ""}`;
+  return `<section class="block">
+    <button class="section-toggle row label" type="button" data-action="toggle-subagents" aria-expanded="${!subagentsCollapsed}" aria-controls="subagent-list">
+      <span>${heading}</span>
+      <span class="subagent-count sub small">${summary}</span>${CHEVRON}
+    </button>
+    <ul id="subagent-list" class="list"${subagentsCollapsed ? " hidden" : ""}>${subagentsCollapsed ? "" : agents.map(({ name, model, status }) => {
+      const label = status === "unknown" ? "Status unknown" : TURN_STATUS[status];
+      const icon = status === "in-progress" ? "●" : status === "finished" ? "✓" : status === "interrupted" ? "×" : "?";
+      return `<li class="subagent-row">
+        <span class="agent-status ${esc(status)}" role="img" aria-label="${label}" title="${label}">${icon}</span>
+        <span class="title" title="${esc(name)}">${esc(name)}</span>
+        <span class="model-name sub small">${esc(modelLabel(model))}</span>
+      </li>`;
+    }).join("")}</ul>
+  </section>`;
+}
+
 function turnCost(t: ContextTurn): string {
   const elapsed = t.status === "in-progress" && t.startedAt != null
     ? `${durationText(Math.max(0, Date.now() - t.startedAt))} elapsed`
@@ -505,7 +533,7 @@ function activitySection(s: ContextSnapshot): string {
   const hasEarlier = count > turns.length;
   const canCollapse = turns.length > TURN_HISTORY_PAGE_SIZE;
   return `<section class="block">
-    <button class="turn-history-toggle row label" type="button" data-action="toggle-turn-history" aria-expanded="${!historyCollapsed}" aria-controls="turn-history-body">
+    <button class="section-toggle row label" type="button" data-action="toggle-turn-history" aria-expanded="${!historyCollapsed}" aria-controls="turn-history-body">
       <span>Turn history(${int(count)})</span><span aria-hidden="true">${CHEVRON}</span>
     </button>
     <div id="turn-history-body"${historyCollapsed ? " hidden" : ""}>${historyCollapsed ? "" : `
@@ -624,13 +652,6 @@ function notesSection(s: ContextSnapshot): string {
 
 // ---------- page ----------
 
-// Problems come most severe first, so the first one sets the pill's color.
-function issuesPill(s: ContextSnapshot | null): string {
-  const n = s?.problems.length ?? 0;
-  if (!s || !n) return "";
-  return `<span class="pill ${s.problems[0].severity}"><i></i>${n} issue${n === 1 ? "" : "s"}</span>`;
-}
-
 function header(s: ContextSnapshot | null): string {
   const t = s?.thread;
   const title = t ? t.title || "Untitled thread" : "";
@@ -638,7 +659,6 @@ function header(s: ContextSnapshot | null): string {
     <header class="head">
       <div class="head-row">
         <h1>ShowMeTheTokens</h1>
-        ${issuesPill(s)}
         ${s ? `<span class="updated" title="Last checked">${updatedText(checkedAt)}</span>` : ""}
         <button class="icon-btn ${loading ? "spin" : ""}" type="button" data-action="refresh" title="Refresh" aria-label="Refresh">
           <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6"/><path d="M16.5 3.5v3.2h-3.2"/></svg>
@@ -672,6 +692,7 @@ function draw(): void {
       ${header(s)}
       ${overview(s, 132)}
       ${modelUsageSection(s)}
+      ${subagentsSection(s)}
       ${activitySection(s)}
       ${problemsSection(s)}
       ${contextSection(s)}
@@ -705,10 +726,11 @@ root.addEventListener("click", (event) => {
     render();
     root.querySelector<HTMLElement>('[data-action="earlier-turns"]')?.focus();
   }
-  if (target.dataset.action === "toggle-turn-history") {
-    historyCollapsed = !historyCollapsed;
+  if (target.dataset.action === "toggle-turn-history" || target.dataset.action === "toggle-subagents") {
+    if (target.dataset.action === "toggle-subagents") subagentsCollapsed = !subagentsCollapsed;
+    else historyCollapsed = !historyCollapsed;
     render();
-    root.querySelector<HTMLElement>('[data-action="toggle-turn-history"]')?.focus();
+    root.querySelector<HTMLElement>(`[data-action="${target.dataset.action}"]`)?.focus();
   }
   if (target.dataset.action === "row" && target.dataset.id) {
     openRow = openRow === target.dataset.id ? null : target.dataset.id;
@@ -862,6 +884,7 @@ function applySnapshot(next: ContextSnapshot): void {
   if (state?.thread && state.thread.id !== next.thread?.id) {
     turnLimit = TURN_HISTORY_PAGE_SIZE;
     historyCollapsed = false;
+    subagentsCollapsed = false;
     earlierError = false;
     if (openRow?.startsWith("turn-")) openRow = null;
   }
@@ -941,7 +964,10 @@ async function follow(): Promise<void> {
         arguments: t?.isCurrent ? { threadId: t.id, ...(t.rolloutBytes != null ? { size: t.rolloutBytes } : {}) } : { since: openedAt },
       });
       if (mine !== loop) return;
-      if ((result.structuredContent as { changed?: boolean } | undefined)?.changed) await refresh();
+      const changed = (result.structuredContent as { changed?: boolean } | undefined)?.changed;
+      // Recheck active children on a long-poll timeout if no completion reached the parent.
+      const recheck = Date.now() - started >= RETRY_MS && state.subagents?.some((a) => a.status === "in-progress");
+      if (changed || recheck) await refresh();
       // A wait that ends at once with nothing new (e.g. no rollout yet) must not spin.
       else if (Date.now() - started < 1000) await new Promise((r) => setTimeout(r, RETRY_MS));
     } catch {

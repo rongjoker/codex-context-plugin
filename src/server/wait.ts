@@ -10,7 +10,11 @@ const MAX_WAIT_MS = 40_000;
 const SETTLE_MS = 400;
 const TAIL_BYTES = 64 * 1024;
 const NEW_THREAD_CHECK_MS = 2_000;
-const TURN_MARKERS = ["task_started", "token_count", "task_complete", "turn_aborted"].map((type) => Buffer.from(`"type":"${type}"`));
+// A child can report completion while the parent is still waiting for a tool.
+const TURN_MARKERS = [
+  ...["task_started", "token_count", "task_complete", "turn_aborted", "inter_agent_communication_metadata"].map((type) => `"type":"${type}"`),
+  '"name":"spawn_agent"', '"name":"followup_task"',
+].map((marker) => Buffer.from(marker));
 
 type Waited = { changed: boolean };
 
