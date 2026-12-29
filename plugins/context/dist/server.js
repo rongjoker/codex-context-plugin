@@ -38587,11 +38587,12 @@ var RecentActivity = class {
   get subagentTurn() {
     const turn = this.active ?? this.finished.at(-1);
     if (!turn?.id || !turn.rootId || turn.id === turn.rootId) return null;
-    return { status: turn.status, model: turn.lastModel ?? turn.settings?.model ?? null };
+    const settings = turn.lastRequest ?? turn.settings;
+    return { status: turn.status, model: settings?.model ?? null, effort: settings?.effort ?? null };
   }
   addUsage(settings, tokens, breakdown) {
     if (!this.active) this.start();
-    if (settings.model) this.active.lastModel = settings.model;
+    if (settings.model) this.active.lastRequest = settings;
     const usage = this.active.usage ??= { models: [], incomplete: false };
     addRequestUsage(usage.models, settings, tokens, breakdown);
     if (!settings.model || !breakdown) usage.incomplete = true;
@@ -38671,7 +38672,7 @@ var RecentActivity = class {
     const turns = this.finished.slice(Math.max(0, this.finished.length - (limit - reserved))).reverse();
     if (this.active) turns.unshift(this.active);
     return {
-      turns: turns.map(({ prompt, id, rootId, settings, lastModel, ...turn }) => ({
+      turns: turns.map(({ prompt, id, rootId, settings, lastRequest, ...turn }) => ({
         ...turn,
         largest: [...turn.largest],
         ...turn.models ? { models: [...turn.models] } : {},
@@ -39715,6 +39716,7 @@ function subagentSummary(child, rollout) {
   return {
     name: child.name?.trim() || child.title?.trim() || child.agent_path?.split("/").at(-1)?.trim() || child.agent_nickname?.trim() || `Agent ${child.id.slice(-8)}`,
     model: turn?.model?.trim() || child.model?.trim() || null,
+    effort: turn?.effort?.trim() || null,
     status: stale ? "unknown" : turn?.status ?? "unknown"
   };
 }

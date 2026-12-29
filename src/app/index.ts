@@ -478,13 +478,13 @@ function subagentsSection(s: ContextSnapshot): string {
       <span>${heading}</span>
       <span class="subagent-count sub small">${summary}</span>${CHEVRON}
     </button>
-    <ul id="subagent-list" class="list"${subagentsCollapsed ? " hidden" : ""}>${subagentsCollapsed ? "" : agents.map(({ name, model, status }) => {
+    <ul id="subagent-list" class="list"${subagentsCollapsed ? " hidden" : ""}>${subagentsCollapsed ? "" : agents.map(({ name, model, effort, status }) => {
       const label = status === "unknown" ? "Status unknown" : TURN_STATUS[status];
       const icon = status === "in-progress" ? "●" : status === "finished" ? "✓" : status === "interrupted" ? "×" : "?";
       return `<li class="subagent-row">
         <span class="agent-status ${esc(status)}" role="img" aria-label="${label}" title="${label}">${icon}</span>
         <span class="title" title="${esc(name)}">${esc(name)}</span>
-        <span class="model-name sub small">${esc(modelLabel(model))}</span>
+        <span class="model-name sub small">${esc(effort ? modelSettingsLabel({ model, effort }) : modelLabel(model))}</span>
       </li>`;
     }).join("")}</ul>
   </section>`;

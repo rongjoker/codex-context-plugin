@@ -29,9 +29,8 @@ export type TurnUsage = {
 
 export type SubagentUsage = TurnUsage & { name: string | null };
 
-export type SubagentSummary = {
+export type SubagentSummary = TurnModel & {
   name: string;
-  model: string | null;
   status: ContextTurn["status"] | "unknown";
 };
 

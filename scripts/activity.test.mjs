@@ -189,8 +189,10 @@ test("lists direct subagents across pages and refreshes their status independent
   assert.deepEqual((await panel()).subagents, []);
 
   // A fork can initially contain only the parent's in-progress turn.
-  const active = await add("a", "root", [event("task_started", "old")], "/root/review", "Newton", "old-model");
-  assert.equal((await panel()).subagents[0].status, "unknown");
+  const active = await add("a", "root", [
+    event("task_started", "old"), turnContext("old", "parent-model", "medium"),
+  ], "/root/review", "Newton", "old-model");
+  assert.deepEqual((await panel()).subagents[0], { name: "review", status: "unknown", model: "old-model", effort: null });
   await appendFile(active, event("turn_aborted", "old") + timed("task_started", "a1", { root_turn_id: "old" })
     + turnContext("a1", "sol", "high") + counted(70, 60, 10));
   await add("b", "root", [timed("task_started", "b1", { root_turn_id: "old" }), event("turn_aborted", "b1")], null, "Euler", "astra");
@@ -200,9 +202,9 @@ test("lists direct subagents across pages and refreshes their status independent
     update threads set title = 'Check logs' where id = 'c'`);
   const snapshot = await panel();
   assert.deepEqual(snapshot.subagents, [
-    { name: "review", status: "in-progress", model: "sol" },
-    { name: "Check logs", status: "unknown", model: null },
-    { name: "Euler", status: "interrupted", model: "astra" },
+    { name: "review", status: "in-progress", model: "sol", effort: "high" },
+    { name: "Check logs", status: "unknown", model: null, effort: null },
+    { name: "Euler", status: "interrupted", model: "astra", effort: null },
   ]);
   assert.equal(snapshot.modelUsage.models[0].tokens, 100);
   assert.equal(snapshot.recentTurns[0].subagents, undefined);
@@ -211,7 +213,13 @@ test("lists direct subagents across pages and refreshes their status independent
   assert.ok(expanded.recentTurns[1].subagents.some((agent) => agent.name === "Newton"));
   assert.equal((await contextSnapshot("inline", "root")).subagents, undefined);
   await appendFile(active, event("task_complete", "a1"));
-  assert.equal((await panel()).subagents.find((agent) => agent.name === "review").status, "finished");
+  const review = async () => (await panel()).subagents.find((agent) => agent.name === "review");
+  assert.deepEqual(await review(), { name: "review", status: "finished", model: "sol", effort: "high" });
+  await appendFile(active, timed("task_started", "a2", { root_turn_id: "new" }) + turnContext("a2", "sol", "ultra"));
+  assert.deepEqual(await review(), { name: "review", status: "in-progress", model: "sol", effort: "ultra" });
+  await appendFile(active, record("token_usage_record", { model: "astra", thread_token_usage: { total_tokens: 100 } })
+    + counted(100, 25, 5));
+  assert.deepEqual(await review(), { name: "review", status: "in-progress", model: "astra", effort: "ultra" });
   // The parent can receive an agent's response without recording a token update.
   await appendFile(root, record("inter_agent_communication_metadata", {}));
   assert.deepEqual(await waitForChange("root", undefined, snapshot.thread.rolloutBytes), { changed: true });

@@ -125,6 +125,7 @@ function subagentSummary(child: Descendant, rollout?: Rollout): SubagentSummary 
     name: child.name?.trim() || child.title?.trim() || child.agent_path?.split("/").at(-1)?.trim()
       || child.agent_nickname?.trim() || `Agent ${child.id.slice(-8)}`,
     model: turn?.model?.trim() || child.model?.trim() || null,
+    effort: turn?.effort?.trim() || null,
     status: stale ? "unknown" : turn?.status ?? "unknown",
   };
 }
